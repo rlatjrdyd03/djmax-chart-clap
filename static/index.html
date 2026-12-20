@@ -1,0 +1,442 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>채보 박자·클랩 분석기</title>
+  <link rel="stylesheet" href="/static/style.css?v=18" />
+</head>
+<body>
+  <!-- Single Clean Top Bar -->
+  <header class="topbar">
+    <div class="topbar-group">
+      <span class="app-title">채보 박자 분석기</span>
+      <span class="v-sep"></span>
+
+      <div class="mode-seg" id="modeSelector" role="group" aria-label="버튼 모드">
+        <button type="button" class="seg-btn active" data-mode="4B">4B</button>
+        <button type="button" class="seg-btn" data-mode="5B">5B</button>
+        <button type="button" class="seg-btn" data-mode="6B">6B</button>
+        <button type="button" class="seg-btn" data-mode="8B">8B</button>
+      </div>
+
+      <label class="btn btn-accent" for="inputGameplayVideo" title="녹화한 플레이 영상(.mp4)을 열어 기어에서 노트와 클랩음을 자동 추출합니다">플레이 영상 열기</label>
+      <input type="file" id="inputGameplayVideo" accept="video/mp4,video/webm,video/x-matroska,video/quicktime,.mp4,.mkv,.webm,.mov" hidden />
+
+      <label class="btn" for="inputChartImage" title="평면 채보 이미지(PNG/JPG) 또는 저장한 채보 JSON 열기 (Ctrl+V 지원)">이미지 / JSON</label>
+      <input type="file" id="inputChartImage" accept="image/png,image/jpeg,image/webp,image/bmp,.json,application/json" hidden />
+
+      <button type="button" class="btn" id="btnOpenLibrary" title="저장해 둔 채보 보관함 열기 (재추출 없이 즉시 불러오기)">보관함 <span id="lblLibCount" class="lib-count-badge" hidden>0</span></button>
+      <button type="button" class="btn" id="btnOpenGuide" title="플레이 영상 녹화 팁 및 채보 캡처 주의사항 보기">사용법</button>
+    </div>
+
+    <div class="topbar-group">
+      <input
+        type="text"
+        id="inputExportTitle"
+        class="export-title-input"
+        placeholder="저장 파일명 (자동 인식)"
+        title="비워두면 파일명에서 자동 추출, 직접 입력도 가능"
+        autocomplete="off"
+      />
+      <button type="button" class="btn btn-export" id="btnExpOverlay" data-export="overlay" title="불러온 플레이 영상 원본 화질에 추출된 클랩음을 합성해 초고속 저장" hidden>영상+클랩 MP4</button>
+      <button type="button" class="btn btn-export" data-export="generated" title="박자 보조선과 비트 색상이 표시된 자체 채보 영상 생성">채보 MP4</button>
+      <button type="button" class="btn" data-export="wav_only" title="합성된 클랩 오디오 WAV 출력">WAV</button>
+      <button type="button" class="btn" id="btnExpPlanePng" title="현재 채보를 깔끔한 다단 평면 채보 PNG 이미지로 저장">평면 PNG</button>
+      <button type="button" class="btn btn-accent" id="btnSaveToLibrary" title="현재 채보(및 연동된 영상)를 내 채보 보관함에 저장해 다음에 1클릭으로 열기">보관함 저장</button>
+      <button type="button" class="btn" id="btnSaveJson" title="현재 채보 데이터를 가벼운 JSON 파일로 저장 (다시 열기 가능)">JSON</button>
+    </div>
+  </header>
+
+  <!-- Main Workstation Body -->
+  <div class="workstation">
+    <!-- Left Streamlined Inspector -->
+    <aside class="inspector">
+      <!-- 1. Clap Sound & Mixing (Always Used) -->
+      <section class="panel-sec">
+        <div class="sec-head">
+          <span>클랩 사운드</span>
+          <button type="button" class="btn-xs" id="btnTestClap">테스트</button>
+        </div>
+        <div class="sec-body">
+          <div class="field-row">
+            <label for="selClapPreset">타격 음색</label>
+            <select id="selClapPreset" class="full-select">
+              <option value="woodblock" selected>우드블록 (박자 분석 권장)</option>
+              <option value="clap">스튜디오 클랩 (어시스트 틱)</option>
+              <option value="rimshot">림샷 (건조한 단타)</option>
+              <option value="click">디지털 클릭 (고속 폭타용)</option>
+              <option value="custom">사용자 WAV 파일...</option>
+            </select>
+          </div>
+
+          <div class="field-row" id="rowCustomWav" hidden>
+            <label>커스텀 WAV</label>
+            <div class="field-ctrl">
+              <label class="btn-xs" for="inputCustomWav">WAV 선택</label>
+              <input type="file" id="inputCustomWav" accept=".wav,audio/wav" hidden />
+              <span id="lblCustomWav" class="dim-ellipsis">미선택</span>
+            </div>
+          </div>
+
+          <div class="field-row">
+            <label for="rngClapVol">클랩 음량</label>
+            <div class="field-ctrl">
+              <input type="range" id="rngClapVol" min="0" max="200" step="1" value="115" />
+              <span id="lblClapVol" class="mono-val">115%</span>
+            </div>
+          </div>
+
+          <div class="field-row" id="rowVideoVol" hidden>
+            <label for="rngVideoVol">영상 원곡 음량</label>
+            <div class="field-ctrl">
+              <input type="range" id="rngVideoVol" min="0" max="100" step="1" value="70" />
+              <span id="lblVideoVol" class="mono-val">70%</span>
+            </div>
+          </div>
+
+          <div class="field-row" title="블루투스/오디오 지연 보정 — 음수(-)는 클랩을 더 빠르게, 양수(+)는 더 늦게 울립니다">
+            <label for="rngClapSync">싱크 미세조정</label>
+            <div class="field-ctrl sync-ctrl">
+              <button type="button" class="btn-xs mono" id="btnSyncMinus" title="-5ms 빠르게">-5</button>
+              <input type="range" id="rngClapSync" min="-150" max="150" step="1" value="0" />
+              <button type="button" class="btn-xs mono" id="btnSyncPlus" title="+5ms 늦게">+5</button>
+              <span id="lblClapSync" class="mono-val sync-val" title="클릭하면 0ms로 초기화">0ms</span>
+            </div>
+          </div>
+
+          <div class="check-row">
+            <label><input type="checkbox" id="chkDistinctSide" checked /> 사이드 / 8B 트리거 음색·좌우 분리</label>
+          </div>
+          <div class="check-row">
+            <label><input type="checkbox" id="chkMetronome" /> 4분음표 정박 메트로놈 추가</label>
+          </div>
+        </div>
+      </section>
+
+      <!-- 2. Song Tempo / SOFLAN (Compact) -->
+      <section class="panel-sec">
+        <div class="sec-head">
+          <span>템포 (BPM)</span>
+          <button type="button" class="btn-xs" id="btnToggleSoflan">변속 0구간</button>
+        </div>
+        <div class="sec-body">
+          <div class="field-row">
+            <label for="numBpm">기본 BPM</label>
+            <div class="field-ctrl">
+              <input type="number" id="numBpm" class="mono-input w-72" value="170.0" min="20" max="999" step="0.5" />
+            </div>
+          </div>
+
+          <div class="subsec" id="soflanWrap" hidden>
+            <div class="subsec-head">
+              <span>변속 구간 (SOFLAN)</span>
+              <button type="button" class="btn-xs" id="btnAddBpmChange">+ 추가</button>
+            </div>
+            <div id="bpmChangeList" class="soflan-list"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 3. Manual Image CV Settings (Contextual: ONLY visible when a manual image is pasted/opened!) -->
+      <section class="panel-sec" id="secManualCv" hidden>
+        <div class="sec-head">
+          <span>이미지 인식</span>
+          <div class="field-ctrl">
+            <button type="button" class="btn-xs" id="btnToggleManualCv">고급 보정</button>
+            <button type="button" class="btn-xs btn-accent" id="btnReparse">재분석</button>
+          </div>
+        </div>
+        <div class="sec-body" id="manualCvBody" hidden>
+          <div class="field-row">
+            <label for="selLayoutStyle">레인 배치</label>
+            <select id="selLayoutStyle" class="full-select">
+              <option value="auto">자동 감지</option>
+              <option value="separated">외곽 분리형 (별도 열)</option>
+              <option value="overlay">오버레이형 (트랙 겹침)</option>
+            </select>
+          </div>
+
+          <div class="field-row">
+            <label for="selDirection">진행 방향</label>
+            <select id="selDirection" class="full-select">
+              <option value="bottom_to_top">아래 → 위 (표준)</option>
+              <option value="top_to_bottom">위 → 아래</option>
+            </select>
+          </div>
+
+          <div class="field-row">
+            <label for="selMaxSubdiv">최소 박자 그리드</label>
+            <select id="selMaxSubdiv" class="full-select">
+              <option value="16">1/16 + 1/12</option>
+              <option value="24">1/24 (6연음)</option>
+              <option value="32">1/32 + 1/24</option>
+              <option value="48">1/48 + 1/32</option>
+              <option value="64" selected>1/64 + 1/48 (자동·최대)</option>
+            </select>
+          </div>
+
+          <div class="field-row">
+            <label for="numColCount">기둥 / 기둥당 마디</label>
+            <div class="field-ctrl">
+              <input type="number" id="numColCount" class="mono-input w-54 text-center" placeholder="자동" min="1" max="60" />
+              <span class="slash">/</span>
+              <input type="number" id="numMeasPerCol" class="mono-input w-54 text-center" placeholder="자동" min="1" max="32" />
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 5. Rhythm Breakdown Summary -->
+      <section class="panel-sec grow-sec">
+        <div class="sec-head">
+          <span>박자 구성 통계</span>
+          <span id="lblTotalNotes" class="mono-dim">0 notes</span>
+        </div>
+        <div class="sec-body">
+          <div id="subdivStatsGrid" class="stats-table"></div>
+        </div>
+      </section>
+    </aside>
+
+    <!-- Center Viewport Area -->
+    <main class="center-stage">
+      <!-- Viewport Tab Strip & Essential Gear Controls -->
+      <div class="viewbar">
+        <div class="view-tabs" role="tablist">
+          <button type="button" class="tab-btn" id="tabBtnVideo" data-tab="video" hidden>영상 분석 &amp; 검수</button>
+          <button type="button" class="tab-btn active" data-tab="chart">분석 채보 기어</button>
+          <button type="button" class="tab-btn" id="tabBtnImage" data-tab="image">원본 평면 채보</button>
+        </div>
+
+        <div class="view-controls">
+          <label class="inline-ctrl">
+            <span>색상</span>
+            <select id="selColorMode" class="compact-select">
+              <option value="subdivision" selected>박자 단위 (4~64비트)</option>
+              <option value="djmax">디맥 건반 색상</option>
+            </select>
+          </label>
+
+          <span class="v-sep"></span>
+
+          <label class="inline-ctrl">
+            <span>배속</span>
+            <input type="number" id="numScrollSpeed" class="mono-input w-46" value="2.4" min="0.5" max="8.0" step="0.2" />
+            <select id="selScrollMode" class="compact-select" title="변속 구간에서 레인 스크롤 방식 (일정 속도 / 인게임 변속 반영)">
+              <option value="cmod" selected>일정 속도</option>
+              <option value="xmod">변속 반영</option>
+            </select>
+          </label>
+
+          <span class="v-sep"></span>
+
+          <label class="inline-chk" title="분석 채보 기어와 출력 MP4에 초록색 변속선과 BPM 배지를 표시합니다">
+            <input type="checkbox" id="chkShowSoflan" checked /> 변속 표시
+          </label>
+
+          <label class="inline-chk edit-toggle" title="체크하면 정지 상태에서 기어를 클릭해 노트를 추가/삭제할 수 있습니다">
+            <input type="checkbox" id="chkEditMode" /> 노트 편집
+          </label>
+
+          <label class="inline-ctrl" id="ctrlEditSnap" hidden>
+            <span>그리드</span>
+            <select id="selEditSnap" class="compact-select">
+              <option value="4">1/4</option>
+              <option value="8">1/8</option>
+              <option value="12">1/12</option>
+              <option value="16" selected>1/16</option>
+              <option value="24">1/24</option>
+              <option value="32">1/32</option>
+              <option value="48">1/48</option>
+              <option value="64">1/64</option>
+            </select>
+          </label>
+        </div>
+      </div>
+
+      <!-- Export / Notice Banner -->
+      <div id="exportNotice" class="notice-strip" hidden>
+        <span id="exportNoticeText">준비 중...</span>
+        <div class="notice-actions">
+          <a id="exportDownloadLink" class="btn-xs btn-accent" href="#" download hidden>파일 다운로드</a>
+          <button type="button" class="btn-xs" id="btnCloseNotice">닫기</button>
+        </div>
+      </div>
+
+      <!-- Main Stage Panes -->
+      <div class="stage-panes" id="stagePanes" data-active-tab="chart">
+        <!-- Video Scan & Interactive Gear ROI Pane -->
+        <div class="pane pane-video-scan" id="paneVideo" hidden>
+          <div class="pane-header">
+            <span id="lblVideoInfo" class="pane-title-ellipsis">플레이 영상 (기어 테두리·판정선 드래그 조정 가능)</span>
+            <div class="pane-header-right">
+              <span class="inline-ctrl" title="비워두면 인트로·아웃트로를 자동 제외합니다">
+                <span>구간(초)</span>
+                <button type="button" class="btn-xs" id="btnVidMarkStart" title="현재 재생 위치를 추출 시작점으로 지정">시작</button>
+                <input type="number" id="numVidStartSec" class="mono-input w-46 text-center" placeholder="자동" min="0" step="0.5" />
+                <span class="slash">~</span>
+                <input type="number" id="numVidEndSec" class="mono-input w-46 text-center" placeholder="자동" min="0" step="0.5" />
+                <button type="button" class="btn-xs" id="btnVidMarkEnd" title="현재 재생 위치를 추출 끝점으로 지정">끝</button>
+              </span>
+              <span class="v-sep"></span>
+              <label class="inline-chk" title="30fps 녹화의 프레임 드롭 흔들림(±15ms)을 BPM 박자 격자에 깔끔하게 보정합니다"><input type="checkbox" id="chkVidQuantize" checked /> 박자 정렬</label>
+              <label class="inline-chk"><input type="checkbox" id="chkVidDetectSide" checked /> 사이드</label>
+              <label class="inline-chk"><input type="checkbox" id="chkVidShowRoi" checked /> 박스</label>
+              <button type="button" class="btn-xs" id="btnAutoDetectRoi" title="영상에서 기어 영역과 판정선 자동 탐지">자동 탐지</button>
+              <button type="button" class="btn-xs btn-accent" id="btnExtractFromVideo" title="지정한 기어 영역에서 노트·클랩음·평면 채보를 자동 생성합니다">채보·클랩 추출</button>
+              <button type="button" class="btn-xs" id="btnCloseVideo" title="불러온 영상 닫기">닫기</button>
+            </div>
+          </div>
+          <div class="video-scan-stage" id="videoScanStage">
+            <video id="videoPlayer" playsinline preload="auto"></video>
+            <canvas id="videoOverlayCanvas"></canvas>
+          </div>
+        </div>
+
+        <!-- Live Rhythm Analysis Falling-Note Canvas -->
+        <div class="pane pane-chart" id="paneChart">
+          <div class="canvas-wrap">
+            <canvas id="chartCanvas"></canvas>
+          </div>
+        </div>
+
+        <!-- Image Verification Overlay Pane -->
+        <div class="pane pane-image" id="paneImage" hidden>
+          <div class="pane-header">
+            <span id="lblImageInfo">원본 평면 채보 (클릭: 해당 위치로 이동 · 드래그: 패닝 · 휠: 확대)</span>
+            <div class="pane-header-right">
+              <label class="inline-ctrl" title="평면 채보 이미지와 [평면 PNG] 저장 색상을 전환합니다">
+                <span>평면 색상</span>
+                <select id="selPlaneColorMode" class="compact-select">
+                  <option value="djmax" selected>디맥 원본 색상</option>
+                  <option value="subdivision">박자 단위 (4~64비트)</option>
+                </select>
+              </label>
+              <label class="inline-chk"><input type="checkbox" id="chkShowOverlay" checked /> 인식 마디·노트 오버레이</label>
+              <button type="button" class="btn-xs btn-accent" id="btnImgJumpPlayhead" title="현재 재생 중인 평면 채보 위치로 화면 이동">현위치</button>
+              <button type="button" class="btn-xs" id="btnImgFit">화면 맞춤</button>
+              <button type="button" class="btn-xs" id="btnImg100">100%</button>
+            </div>
+          </div>
+          <div class="canvas-wrap" id="imgViewport">
+            <canvas id="imageCanvas"></canvas>
+          </div>
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <!-- Bottom DAW Transport & Measure Minimap Timeline -->
+  <footer class="bottom-bar">
+    <div class="timeline-wrap">
+      <canvas id="timelineCanvas" height="32"></canvas>
+    </div>
+
+    <div class="transport-row">
+      <div class="transport-left">
+        <button type="button" class="btn-transport" id="btnStop" title="처음으로">|&lt;</button>
+        <button type="button" class="btn-transport" id="btnPrevMeas" title="이전 마디 (←)">-1M</button>
+        <button type="button" class="btn-transport btn-play" id="btnPlayPause" title="재생 / 일시정지 (Space)">재생</button>
+        <button type="button" class="btn-transport" id="btnNextMeas" title="다음 마디 (→)">+1M</button>
+
+        <span class="v-sep"></span>
+
+        <div class="readout-box mono">
+          <span id="roTime">00:00.000</span>
+          <span class="ro-div">|</span>
+          <span id="roMeasure">M001 : 1/4</span>
+          <span class="ro-div">|</span>
+          <span id="roBpm">170.0 BPM</span>
+        </div>
+      </div>
+
+      <div class="transport-center">
+        <span class="ctrl-tag">구간 반복</span>
+        <button type="button" class="btn-xs mono" id="btnSetLoopA" title="현재 마디를 시작점 A로 지정 (I)">A 지정</button>
+        <input type="number" id="numLoopA" class="mono-input w-46 text-center" min="1" value="1" title="반복 시작 마디" />
+        <span class="slash">~</span>
+        <input type="number" id="numLoopB" class="mono-input w-46 text-center" min="1" value="4" title="반복 종료 마디" />
+        <button type="button" class="btn-xs mono" id="btnSetLoopB" title="현재 마디를 종료점 B로 지정 (O)">B 지정</button>
+        <button type="button" class="btn-xs" id="btnToggleLoop" title="A-B 구간 반복 켜기/끄기 (L)">반복 OFF</button>
+      </div>
+
+      <div class="transport-right">
+        <span class="ctrl-tag">속도</span>
+        <div class="speed-seg" id="speedSelector">
+          <button type="button" class="seg-btn mono" data-rate="0.25">0.25x</button>
+          <button type="button" class="seg-btn mono" data-rate="0.5">0.50x</button>
+          <button type="button" class="seg-btn mono" data-rate="0.75">0.75x</button>
+          <button type="button" class="seg-btn mono active" data-rate="1">1.00x</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="statusbar">
+      <span id="statusLeft" class="status-ellipsis">준비됨 — 상단 [플레이 영상 열기] 또는 [평면 이미지 (Ctrl+V)]로 채보를 불러오세요.</span>
+      <span class="mono-dim status-shortcuts">Space 재생 · 휠/←/→ 마디 이동 · I/O/L 구간반복 · 개인 연습용 비공식 도구</span>
+    </div>
+  </footer>
+
+  <!-- Usage & Capture Warning Modal -->
+  <div class="modal-backdrop" id="guideModal" hidden>
+    <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="guideModalTitle">
+      <div class="modal-head">
+        <span id="guideModalTitle">사용법 — 플레이 영상 추출 &amp; 평면 채보 캡처</span>
+        <button type="button" class="btn-xs" id="btnCloseGuide">닫기</button>
+      </div>
+      <div class="modal-body">
+        <h4>1. 플레이 영상(.mp4)에서 채보·클랩 자동 추출 (추천 · 외부 사이트 무의존)</h4>
+        <ol>
+          <li>인게임에서 <strong>BGA 암전(어둡게) + 심플 노트/기어 스킨 + 이펙트 최소화</strong> 상태로 플레이(또는 노트를 치지 않고 흘려보내기)를 녹화합니다.</li>
+          <li>상단 <strong>4B / 5B / 6B / 8B</strong>를 고른 뒤 <strong>[플레이 영상 열기]</strong>로 MP4를 불러옵니다.</li>
+          <li>기어 영역과 판정선이 자동으로 잡히며, 테두리나 판정선을 마우스로 드래그해 픽셀 단위로 미세 조정할 수 있습니다.</li>
+          <li><strong>[영상에서 채보·클랩 추출]</strong>을 누르면 단타·롱노트·사이드·변속이 자동 추출되고, 바로 <strong>영상 + 클랩 동시 재생</strong> 및 <strong>[영상+클랩 MP4] / [채보 MP4] / [WAV]</strong> 저장이 가능합니다.</li>
+        </ol>
+
+        <div class="warn-box">
+          <strong>2. 평면 채보 PNG 캡처 시 주의 — 반드시 스크롤을 맨 위로!</strong>
+          <p>웹 페이지가 아래로 스크롤된 상태에서 캡처하면 상단의 <strong>고정 메뉴바</strong>가 채보 기둥 위쪽을 가려 오인식됩니다. 항상 <strong>스크롤 맨 위(Top)</strong>에서 <code>F12</code> → <code>Ctrl+Shift+C</code>로 채보 영역 선택 → <code>Ctrl+Shift+P</code> → <code>노드 스크린샷 캡처</code>로 저장하세요.</p>
+        </div>
+
+        <h4>3. 단축키</h4>
+        <ul>
+          <li><code>Space</code>: 재생 / 일시정지 &nbsp;·&nbsp; <code>← / →</code> 또는 마우스 휠: 1마디 이동 (<code>Shift</code>: 4마디)</li>
+          <li><code>I</code> / <code>O</code> / <code>L</code>: 구간 반복 A 지정 / B 지정 / 반복 켜기·끄기</li>
+          <li><code>Ctrl+V</code>: 클립보드 평면 채보 이미지 붙여넣기</li>
+        </ul>
+
+        <p class="guide-footnote">본 프로그램은 채보 이미지·패턴·음원 데이터를 포함하지 않는 비공식 팬메이드 박자 분석 도구입니다. 개인 연습 및 오프라인 사후 분석 용도로만 사용해 주세요.</p>
+      </div>
+    </div>
+  </div>
+
+  <!-- My Chart Library Modal -->
+  <div class="modal-backdrop" id="libraryModal" hidden>
+    <div class="modal-box modal-library" role="dialog" aria-modal="true" aria-labelledby="libraryModalTitle">
+      <div class="modal-head">
+        <span id="libraryModalTitle">내 채보 보관함</span>
+        <div class="lib-head-actions">
+          <button type="button" class="btn-xs btn-accent" id="btnLibSaveNow" title="현재 작업 중인 채보를 보관함에 바로 저장">현재 채보 저장</button>
+          <button type="button" class="btn-xs" id="btnCloseLibrary">닫기</button>
+        </div>
+      </div>
+      <div class="lib-toolbar">
+        <input type="text" id="inputLibSearch" class="lib-search-input" placeholder="곡 제목 검색..." autocomplete="off" />
+        <div class="mode-seg" id="libModeFilter">
+          <button type="button" class="seg-btn active" data-lib-mode="ALL">전체</button>
+          <button type="button" class="seg-btn" data-lib-mode="4B">4B</button>
+          <button type="button" class="seg-btn" data-lib-mode="5B">5B</button>
+          <button type="button" class="seg-btn" data-lib-mode="6B">6B</button>
+          <button type="button" class="seg-btn" data-lib-mode="8B">8B</button>
+        </div>
+      </div>
+      <div class="modal-body lib-list-wrap" id="libListWrap">
+        <div class="lib-empty">저장된 채보가 아직 없습니다. 채보를 추출한 뒤 상단 [보관함 저장]을 눌러 보관해 보세요.</div>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/app.js?v=25"></script>
+</body>
+</html>

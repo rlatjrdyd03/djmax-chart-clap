@@ -1,0 +1,14 @@
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+dist/
+build/
+*.spec
+workspace/*
+exports/*
+library/*
+!workspace/.gitkeep
+!exports/.gitkeep
+!library/.gitkeep

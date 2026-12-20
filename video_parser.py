@@ -1,0 +1,1899 @@
+"""
+Gameplay Video -> Chart & Clap Extractor for DJMAX RESPECT V (4B / 5B / 6B / 8B).
+
+Uses FFmpeg ROI cropping into compact Space-Time Kymographs (T x Y x 3 per lane)
+with:
+  - Temporal median background subtraction (eliminates static gear & stripe patterns)
+  - Duplicate-frame detection (handles Windows 30fps screen recordings cleanly)
+  - Consensus frame-to-frame shift tracking (no broken tracks on dropped frames)
+  - Local sliding-window velocity estimation (tracks SOFLAN while eliminating
+    per-frame capture jitter to sub-millisecond chord precision)
+  - Inter-lane gap probing for occlusion-free Side Track (SL/SR) & 8B Trigger (TL/TR) detection
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+import math
+import subprocess
+
+import cv2
+import imageio_ffmpeg
+import numpy as np
+
+from parser import quantize_measure_pos
+
+
+def _find_runs_1d(mask: np.ndarray, min_len: int = 5) -> List[Tuple[int, int]]:
+    if mask.size == 0:
+        return []
+    padded = np.empty(mask.size + 2, dtype=np.int8)
+    padded[0] = 0
+    padded[1:-1] = mask.astype(np.int8)
+    padded[-1] = 0
+    diff = np.diff(padded)
+    starts = np.where(diff == 1)[0]
+    ends = np.where(diff == -1)[0] - 1
+    return [(int(s), int(e)) for s, e in zip(starts, ends) if (e - s + 1) >= min_len]
+
+
+def _find_runs_1d_subpixel(
+    mask: np.ndarray,
+    min_len: int = 5,
+    diff_1d: Optional[np.ndarray] = None,
+    thresh: float = 55.0,
+) -> List[Tuple[int, int, float, float]]:
+    if mask.size == 0:
+        return []
+    padded = np.empty(mask.size + 2, dtype=np.int8)
+    padded[0] = 0
+    padded[1:-1] = mask.astype(np.int8)
+    padded[-1] = 0
+    diff = np.diff(padded)
+    starts = np.where(diff == 1)[0]
+    ends = np.where(diff == -1)[0] - 1
+    Y = mask.size
+    out: List[Tuple[int, int, float, float]] = []
+    for s_raw, e_raw in zip(starts, ends):
+        s, e = int(s_raw), int(e_raw)
+        if (e - s + 1) < min_len:
+            continue
+        yt_f = float(s)
+        yb_f = float(e)
+        if diff_1d is not None:
+            if e + 1 < Y:
+                v0 = float(diff_1d[e])
+                v1 = float(diff_1d[e + 1])
+                if v0 > thresh >= v1 and (v0 - v1) > 1e-3:
+                    yb_f = float(e) + (v0 - thresh) / (v0 - v1)
+            if s - 1 >= 0:
+                u0 = float(diff_1d[s])
+                u1 = float(diff_1d[s - 1])
+                if u0 > thresh >= u1 and (u0 - u1) > 1e-3:
+                    yt_f = float(s) - (u0 - thresh) / (u0 - u1)
+        out.append((s, e, yt_f, yb_f))
+    return out
+
+
+def _get_video_info(video_path: Path) -> Dict[str, Any]:
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        raise ValueError(f"영상 파일을 열 수 없습니다: {video_path}")
+    w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    fps = float(cap.get(cv2.CAP_PROP_FPS)) or 60.0
+    n_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    cap.release()
+    dur = (n_frames / fps) if (fps > 0 and n_frames > 0) else 0.0
+    return {
+        "width": w,
+        "height": h,
+        "fps": round(fps, 3),
+        "frame_count": n_frames,
+        "duration_sec": round(dur, 3),
+    }
+
+
+def auto_detect_gear_roi(video_path: Path, mode: str = "4B") -> Dict[str, Any]:
+    """
+    Sample ~28 frames from the middle 15%..85% of the video to locate:
+      - Exact falling-note highway X bounds [x0, x1]
+      - Upper clean scan boundary y0
+      - Horizontal judgment line y_judge
+    Returns normalized (0..1) and pixel coordinates plus video metadata.
+    """
+    info = _get_video_info(video_path)
+    w, h, n = info["width"], info["height"], info["frame_count"]
+    if w < 160 or h < 120 or n < 10:
+        return {
+            **info,
+            "roi": {
+                "x0": int(w * 0.35),
+                "y0": int(h * 0.08),
+                "x1": int(w * 0.65),
+                "y_judge": int(h * 0.72),
+            },
+            "auto_detected": False,
+        }
+
+    cap = cv2.VideoCapture(str(video_path))
+    idxs = np.linspace(int(n * 0.14), int(n * 0.86), 24, dtype=int)
+    samples: List[np.ndarray] = []
+    # Downscale to max width 960 for blazing-fast auto-ROI detection
+    ds = max(1.0, w / 960.0)
+    sw, sh = max(160, int(round(w / ds))), max(120, int(round(h / ds)))
+    for fi in idxs:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, int(fi))
+        ok, fr = cap.read()
+        if ok and fr is not None:
+            samples.append(cv2.resize(fr, (sw, sh), interpolation=cv2.INTER_AREA))
+    cap.release()
+
+    if len(samples) < 5:
+        return {
+            **info,
+            "roi": {
+                "x0": int(w * 0.35),
+                "y0": int(h * 0.08),
+                "x1": int(w * 0.65),
+                "y_judge": int(h * 0.72),
+            },
+            "auto_detected": False,
+        }
+
+    stack = np.stack(samples, axis=0).astype(np.int16)
+    bg = np.median(stack, axis=0)
+    delta = stack - bg[None, :, :, :]  # (S, sh, sw, 3)
+    diffs = np.max(np.abs(delta), axis=3)  # (S, sh, sw)
+
+    # Filter out any non-gameplay frames (intro/outro/loading where > 60% of screen differs from median bg)
+    valid_frames = [i for i in range(len(samples)) if float((diffs[i] > 50).mean()) < 0.60]
+    if len(valid_frames) < 4:
+        valid_frames = list(range(len(samples)))
+    vdiffs = diffs[valid_frames]
+    vdelta = delta[valid_frames]
+    vpos = np.max(np.clip(vdelta, 0, 255), axis=3)
+    vneg = np.max(np.clip(-vdelta, 0, 255), axis=3)
+    n_vf = len(valid_frames)
+
+    # Intermittent bright-note bursts on a steady gear background:
+    # Notes are predominantly brighter than the temporal-median bg (vpos > 45)
+    # and rarely drop far below bg, whereas moving BGA fluctuates symmetrically
+    # (both positive & negative) or changes on >70% of frames.
+    hit_pos = (vpos > 45).sum(axis=0)  # (sh, sw)
+    hit_neg = (vneg > 45).sum(axis=0)  # (sh, sw)
+    max_note_hits = max(4, int(n_vf * 0.72))
+    note_mask = (
+        (hit_pos >= 2)
+        & (hit_pos <= max_note_hits)
+        & (hit_neg <= np.maximum(1, (hit_pos * 0.45).astype(np.int32)))
+    )
+    # Fallback symmetric mask (e.g. inverted light gear skin)
+    sym_mask = (vdiffs > 55).sum(axis=0) >= 2
+
+    y_scan_a, y_scan_b = int(sh * 0.08), int(sh * 0.72)
+    max_hw = int(min(sw * 0.68, sh * 0.74))
+    min_hw = max(int(sw * 0.12), int(sh * 0.18))
+    gap_tol = max(6, int(sw * 0.035))
+
+    def _find_best_highway(active_2d: np.ndarray) -> Optional[Tuple[int, int]]:
+        col_hits = active_2d[y_scan_a:y_scan_b, :].sum(axis=0)
+        col_mask = col_hits > max(10, int((y_scan_b - y_scan_a) * 0.12))
+        x_runs = _find_runs_1d(col_mask, min_len=max(8, int(sw * 0.03)))
+        merged_x: List[Tuple[int, int]] = []
+        for s, e in x_runs:
+            if merged_x and s - merged_x[-1][1] <= gap_tol:
+                merged_x[-1] = (merged_x[-1][0], e)
+            else:
+                merged_x.append((s, e))
+
+        best_cand: Optional[Tuple[int, int]] = None
+        best_sc = -1.0
+        for s, e in merged_x:
+            rw = e - s + 1
+            if rw < min_hw:
+                continue
+            if rw <= max_hw:
+                sc = float(col_hits[s : e + 1].sum())
+                if sc > best_sc:
+                    best_sc = sc
+                    best_cand = (s, e)
+            else:
+                # If BGA noise bridged onto the gear, pick the densest gear-sized sub-window
+                win = min(rw, int(sh * 0.48))
+                csum = np.concatenate(([0.0], np.cumsum(col_hits[s : e + 1], dtype=np.float64)))
+                win_sums = csum[win:] - csum[:-win]
+                bi = int(np.argmax(win_sums))
+                sc = float(win_sums[bi])
+                if sc > best_sc:
+                    best_sc = sc
+                    best_cand = (s + bi, s + bi + win - 1)
+        return best_cand
+
+    active_mask = note_mask
+    best_x = _find_best_highway(note_mask)
+    if best_x is None:
+        active_mask = sym_mask
+        best_x = _find_best_highway(sym_mask)
+
+    if best_x is None:
+        return {
+            **info,
+            "roi": {
+                "x0": int(w * 0.35),
+                "y0": int(h * 0.08),
+                "x1": int(w * 0.65),
+                "y_judge": int(h * 0.72),
+            },
+            "auto_detected": False,
+        }
+
+    sx0, sx1 = best_x
+    # Find vertical active span inside [sx0..sx1]
+    row_hits = active_mask[:, sx0 : sx1 + 1].sum(axis=1)
+    y_runs = _find_runs_1d(row_hits > max(6, int((sx1 - sx0) * 0.15)), min_len=int(sh * 0.25))
+    if y_runs:
+        sy0, sy_end = max(y_runs, key=lambda r: r[1] - r[0])
+    else:
+        sy0, sy_end = int(sh * 0.07), int(sh * 0.68)
+
+    # Locate crisp static horizontal judgment bar in median bg near the bottom of note motion
+    j_lo = max(int(sh * 0.50), min(int(sh * 0.88), sy_end - int(sh * 0.06)))
+    j_hi = min(int(sh * 0.90), sy_end + int(sh * 0.06))
+    sy_judge = sy_end
+    if j_hi > j_lo + 4:
+        strip_bg = bg[j_lo:j_hi, sx0 + 4 : max(sx0 + 6, sx1 - 4)].astype(np.float32)
+        row_luma = strip_bg.mean(axis=(1, 2))
+        row_std = strip_bg.mean(axis=2).std(axis=1)
+        kern = np.ones(9, dtype=np.float32) / 9.0
+        local_avg = np.convolve(row_luma, kern, mode="same")
+        score_j = (row_luma - local_avg) - 0.15 * row_std
+        sy_judge = j_lo + int(np.argmax(score_j))
+
+    # Convert back to full pixel coordinates (sy0 slightly below top gear border)
+    x0 = max(0, int(round(sx0 * ds)) - 2)
+    x1 = min(w - 1, int(round((sx1 + 1) * ds)) + 2)
+    y0 = max(int(round(h * 0.05)), int(round(sy0 * ds)))
+    y_judge = min(h - 2, max(y0 + 120, int(round(sy_judge * ds))))
+
+    return {
+        **info,
+        "roi": {"x0": x0, "y0": y0, "x1": x1, "y_judge": y_judge},
+        "auto_detected": True,
+    }
+
+
+def _estimate_bpm_and_offset(
+    notes: List[Dict[str, Any]],
+    user_bpm: Optional[float] = None,
+) -> Tuple[float, float]:
+    """
+    Estimate base BPM (if not provided by user) and phase-aligned offset_ms
+    from extracted note timestamps, using chord/long-note salience so 1/4
+    downbeats never flip onto 1/8 offbeats.
+    """
+    if not notes:
+        return float(user_bpm or 160.0), 0.0
+
+    # Group simultaneous chord hits (<= 22ms) into unique onset events with musical salience weights
+    sorted_n = sorted(notes, key=lambda n: float(n["time_ms"]))
+    uniq: List[float] = []
+    weights: List[float] = []
+    i = 0
+    while i < len(sorted_n):
+        t0 = float(sorted_n[i]["time_ms"])
+        j = i + 1
+        while j < len(sorted_n) and (float(sorted_n[j]["time_ms"]) - t0) <= 22.0:
+            j += 1
+        grp = sorted_n[i:j]
+        avg_t = float(np.mean([float(x["time_ms"]) for x in grp]))
+        chord_sz = len(grp)
+        has_long = any(x.get("kind") == "long" for x in grp)
+        w_evt = 1.0 + 0.65 * (chord_sz - 1) + (0.65 if has_long else 0.0)
+        uniq.append(avg_t)
+        weights.append(w_evt)
+        i = j
+
+    if user_bpm is not None and float(user_bpm) >= 20.0:
+        bpm = float(user_bpm)
+    else:
+        # Stage 1: Coarse IOI shortlist over 75..250 BPM
+        if len(uniq) < 8:
+            bpm = 160.0
+        else:
+            iois = np.diff(uniq)
+            valid = iois[(iois >= 70.0) & (iois <= 800.0)]
+            if len(valid) < 5:
+                bpm = 160.0
+            else:
+                coarse: List[Tuple[float, float]] = []
+                for cand in np.linspace(80.0, 240.0, 321):  # 0.5 BPM grid
+                    beat_ms = 60000.0 / cand
+                    q_step = beat_ms / 4.0  # 1/16 note
+                    rem = np.abs(valid - np.round(valid / q_step) * q_step)
+                    sc = float(np.mean(rem < min(10.0, q_step * 0.14)))
+                    coarse.append((sc, float(cand)))
+                coarse.sort(key=lambda x: -x[0])
+                top_cands = [c for _, c in coarse[:18]]
+
+                # Stage 2: Global phase-coherence lock across the full song!
+                arr_all = np.array(uniq, dtype=np.float64)
+                fine_grid = set()
+                for c in top_cands:
+                    for off in np.linspace(-1.5, 1.5, 31):  # 0.1 BPM steps
+                        val = round(c + off, 1)
+                        if 75.0 <= val <= 250.0:
+                            fine_grid.add(val)
+
+                best_bpm = top_cands[0]
+                best_coh = -1.0
+                for cand in sorted(fine_grid):
+                    beat_ms = 60000.0 / cand
+                    ang1 = arr_all * (2.0 * math.pi / beat_ms)
+                    r1 = float(abs(np.mean(np.exp(1j * ang1))))
+                    r2 = float(abs(np.mean(np.exp(1j * (2.0 * ang1)))))
+                    r4 = float(abs(np.mean(np.exp(1j * (4.0 * ang1)))))
+                    int_bonus = 0.018 if abs(cand - round(cand)) < 1e-6 else 0.0
+                    range_bonus = 0.03 if 100.0 <= cand <= 215.0 else 0.0
+                    coh = 0.45 * r1 + 0.35 * r2 + 0.20 * r4 + int_bonus + range_bonus
+                    if coh > best_coh:
+                        best_coh = coh
+                        best_bpm = float(cand)
+
+                # Stage 3: 0.01 BPM precision polish (catches decimal-BPM songs like MarbleBlue 198.22 BPM
+                # while keeping integer BPM songs strictly integer via the integer/tenth bonuses!)
+                if len(arr_all) >= 40 and (arr_all[-1] - arr_all[0]) >= 40000.0:
+                    best_b2 = best_bpm
+                    best_c2 = -1.0
+                    for off2 in np.linspace(-0.09, 0.09, 19):
+                        c2 = round(best_bpm + float(off2), 2)
+                        if not (75.0 <= c2 <= 250.0):
+                            continue
+                        bms2 = 60000.0 / c2
+                        a2 = arr_all * (2.0 * math.pi / bms2)
+                        r1 = float(abs(np.mean(np.exp(1j * a2))))
+                        r2 = float(abs(np.mean(np.exp(1j * (2.0 * a2)))))
+                        r4 = float(abs(np.mean(np.exp(1j * (4.0 * a2)))))
+                        if abs(c2 - round(c2)) < 1e-6:
+                            b_pref = 0.022
+                        elif abs(c2 * 10.0 - round(c2 * 10.0)) < 1e-6:
+                            b_pref = 0.010
+                        else:
+                            b_pref = 0.0
+                        coh2 = 0.45 * r1 + 0.35 * r2 + 0.20 * r4 + b_pref
+                        if coh2 > best_c2:
+                            best_c2 = coh2
+                            best_b2 = c2
+                    bpm = round(best_b2, 2)
+                else:
+                    bpm = round(best_bpm, 1)
+
+    # Find the exact beat phase in [0, beat_ms) maximizing salience-weighted 1/4 downbeats
+    beat_ms = 60000.0 / max(1.0, bpm)
+    arr = np.array(uniq, dtype=np.float64)
+    w_arr = np.array(weights, dtype=np.float64)
+    n_lock = max(12, int(len(arr) * 0.80))
+    arr_lock = arr[:n_lock]
+    w_lock = w_arr[:n_lock]
+    # Give opening chord (if >=2 notes or long) extra anchor weight so beat 1 aligns naturally
+    if len(w_lock) > 0 and weights[0] >= 1.6:
+        w_lock = w_lock.copy()
+        w_lock[0] += 4.0
+
+    best_phase = 0.0
+    best_phase_score = -1.0
+    half_b = beat_ms * 0.5
+    tol_ms = min(16.0, beat_ms * 0.07)
+    for ph in np.linspace(0.0, beat_ms, 180, endpoint=False):
+        rel = (arr_lock - ph) % beat_ms
+        d_quarter = np.minimum(rel, beat_ms - rel)
+        d_eighth = np.abs(rel - half_b)
+        sc = float(np.sum(w_lock[d_quarter < tol_ms])) * 1.55 + float(np.sum(w_lock[d_eighth < tol_ms]))
+        if sc > best_phase_score:
+            best_phase_score = sc
+            best_phase = float(ph)
+
+    # Refine best_phase to sub-millisecond median of quarter-beat inliers
+    rel_b = ((arr_lock - best_phase + half_b) % beat_ms) - half_b
+    inl_q = rel_b[np.abs(rel_b) < tol_ms]
+    if len(inl_q) >= 3:
+        best_phase = (best_phase + float(np.median(inl_q))) % beat_ms
+
+    # If the song opens with a prominent chord or long note (weight >= 1.6) that landed on the 1/8 offbeat
+    # of a near-symmetric syncopated chart (e.g. In My Dream), prefer the phase that anchors Beat 1 on 0.0!
+    first_t = uniq[0]
+    if weights[0] >= 1.6:
+        first_rel = (first_t - best_phase) % beat_ms
+        if abs(first_rel - half_b) < tol_ms:
+            alt_ph = (best_phase + half_b) % beat_ms
+            rel_alt = (arr_lock - alt_ph) % beat_ms
+            dq_alt = np.minimum(rel_alt, beat_ms - rel_alt)
+            de_alt = np.abs(rel_alt - half_b)
+            sc_alt = float(np.sum(w_lock[dq_alt < tol_ms])) * 1.55 + float(np.sum(w_lock[de_alt < tol_ms]))
+            if sc_alt >= best_phase_score * 0.88:
+                best_phase = alt_ph
+                rel_b2 = ((arr_lock - best_phase + half_b) % beat_ms) - half_b
+                inl_q2 = rel_b2[np.abs(rel_b2) < tol_ms]
+                if len(inl_q2) >= 3:
+                    best_phase = (best_phase + float(np.median(inl_q2))) % beat_ms
+
+    k_beats = int(round((first_t - best_phase) / beat_ms))
+    offset_ms = round(best_phase + k_beats * beat_ms, 2)
+    if offset_ms > first_t + tol_ms:
+        offset_ms = round(offset_ms - beat_ms, 2)
+    return bpm, max(0.0, offset_ms)
+
+
+def _detect_video_soflan_plateaus(
+    v_times: np.ndarray,
+    v_vals: np.ndarray,
+    trim_t0: int,
+    trim_t1: int,
+    fps: float,
+    v_fallback: float,
+    dy_exact: Optional[np.ndarray] = None,
+    is_dup: Optional[np.ndarray] = None,
+) -> List[Tuple[float, float, float]]:
+    """
+    Segment local highway scroll velocity into piecewise-constant speed plateaus
+    [(start_ms, end_ms, v_px_per_frame), ...] and refine EVERY transition boundary
+    to single-frame (+-16ms) accuracy using raw frame-to-frame `dy_exact`!
+    """
+    if len(v_times) < 12 or trim_t1 <= trim_t0:
+        return [(trim_t0 * 1000.0 / fps, trim_t1 * 1000.0 / fps, v_fallback)]
+
+    # Build clean per-frame velocity signal `v_frame[t]` from non-duplicate `dy_exact`!
+    T_len = len(dy_exact) if dy_exact is not None else (trim_t1 + 1)
+    v_frame = np.full(T_len, np.nan, dtype=np.float64)
+    if dy_exact is not None and is_dup is not None:
+        last_u = -1
+        for t in range(trim_t0, min(trim_t1 + 1, T_len)):
+            if is_dup[t]:
+                continue
+            if last_u >= 0 and not np.isnan(dy_exact[t]) and dy_exact[t] > 0.5:
+                dt_u = t - last_u
+                if 1 <= dt_u <= 4:
+                    v_frame[t] = float(dy_exact[t]) / float(dt_u)
+            last_u = t
+
+    step_fr = max(4, int(round(fps * 0.20)))
+    grid_t = np.arange(trim_t0, trim_t1 + 1, step_fr, dtype=np.float64)
+    grid_v = np.zeros(len(grid_t), dtype=np.float64)
+    half_win = max(10.0, fps * 0.45)
+    for i, tc in enumerate(grid_t):
+        # Prefer sharp single-frame `v_frame` when available, fallback to multi-frame `v_vals`
+        lo_f = max(trim_t0, int(round(tc - half_win)))
+        hi_f = min(T_len, int(round(tc + half_win)) + 1)
+        vf_sub = v_frame[lo_f:hi_f]
+        vf_ok = vf_sub[~np.isnan(vf_sub)]
+        if len(vf_ok) >= 4:
+            grid_v[i] = float(np.median(vf_ok))
+        else:
+            lo = int(np.searchsorted(v_times, tc - half_win, side="left"))
+            hi = int(np.searchsorted(v_times, tc + half_win, side="right"))
+            if hi - lo >= 4:
+                grid_v[i] = float(np.median(v_vals[lo:hi]))
+            else:
+                grid_v[i] = grid_v[i - 1] if i > 0 else v_fallback
+
+    # 3-point median smoothing removes single-frame glitches while preserving short 1.0s SOFLAN dips
+    if len(grid_v) >= 3:
+        sm = grid_v.copy()
+        for i in range(len(grid_v)):
+            sm[i] = float(np.median(grid_v[max(0, i - 1) : min(len(grid_v), i + 2)]))
+        grid_v = sm
+
+    # Detect sustained speed changes (>= 1.8% relative jump catches subtle 190->185 / 190->200 SOFLANs!)
+    segs: List[List[Any]] = [[0, 0, [grid_v[0]]]]
+    for i in range(1, len(grid_v)):
+        cur_med = float(np.median(segs[-1][2]))
+        if abs(grid_v[i] - cur_med) / max(1.0, cur_med) >= 0.018:
+            segs.append([i, i, [grid_v[i]]])
+        else:
+            segs[-1][1] = i
+            segs[-1][2].append(grid_v[i])
+
+    # Two-tier duration filter: >= 4.0% jumps need >= 0.55s (catches short 3-beat SOFLAN steps like 222->212->200),
+    # while subtle shifts (1.8%..4.0%) need >= 1.8s sustained (immune to tracking noise!).
+    step_sec = step_fr / max(1.0, fps)
+    min_pts_big = max(2, int(round(0.55 / step_sec)))
+    min_pts_sub = max(5, int(round(1.80 / step_sec)))
+    merged: List[List[Any]] = []
+    for s in segs:
+        cur_v = float(np.median(s[2]))
+        if merged:
+            prev_v = float(np.median(merged[-1][2]))
+            rel_diff = abs(cur_v - prev_v) / max(1.0, prev_v)
+            need_pts = min_pts_big if rel_diff >= 0.04 else min_pts_sub
+            if rel_diff < 0.018 or len(s[2]) < need_pts:
+                merged[-1][1] = s[1]
+                merged[-1][2].extend(s[2])
+                continue
+        merged.append(s)
+
+    if len(merged) >= 2:
+        rel0 = abs(float(np.median(merged[0][2])) - float(np.median(merged[1][2]))) / max(1.0, float(np.median(merged[1][2])))
+        need0 = min_pts_big if rel0 >= 0.04 else min_pts_sub
+        if len(merged[0][2]) < need0:
+            merged[1][0] = merged[0][0]
+            merged[1][2] = merged[0][2] + merged[1][2]
+            merged.pop(0)
+
+    # Convert to initial frame boundaries [f_bounds[0], f_bounds[1], ..., f_bounds[K]]
+    K = len(merged)
+    f_bounds: List[int] = [trim_t0]
+    for idx_s in range(1, K):
+        f_bounds.append(int(round(grid_t[merged[idx_s][0]])))
+    f_bounds.append(trim_t1)
+
+    # Single-frame L1 step-change refinement on raw `v_frame` (nails DJMAX XMOD transitions to +-1 frame = +-16ms!)
+    if K >= 2 and np.sum(~np.isnan(v_frame)) >= 20:
+        for _pass in range(2):
+            plat_vs = []
+            for idx_s in range(K):
+                a_f, b_f = f_bounds[idx_s], f_bounds[idx_s + 1]
+                pad = min(4, max(0, (b_f - a_f) // 6))
+                sub = v_frame[a_f + pad : max(a_f + pad + 1, b_f - pad)]
+                ok = sub[~np.isnan(sub)]
+                plat_vs.append(float(np.median(ok)) if len(ok) >= 3 else float(np.median(merged[idx_s][2])))
+
+            search_rad = max(18, int(round(fps * 1.1)))
+            for idx_s in range(1, K):
+                v_l, v_r = plat_vs[idx_s - 1], plat_vs[idx_s]
+                f_lo = max(f_bounds[idx_s - 1] + 10, f_bounds[idx_s] - search_rad)
+                f_hi = min(f_bounds[idx_s + 1] - 10, f_bounds[idx_s] + search_rad)
+                if f_hi <= f_lo + 2:
+                    continue
+                sub = v_frame[f_lo:f_hi]
+                valid_m = ~np.isnan(sub)
+                if int(valid_m.sum()) < 6:
+                    continue
+                err_l = np.where(valid_m, np.abs(sub - v_l), 0.0)
+                err_r = np.where(valid_m, np.abs(sub - v_r), 0.0)
+                # Total L1 cost if step happens at local index `j`: sum(err_l[:j]) + sum(err_r[j:])
+                cs_l = np.concatenate(([0.0], np.cumsum(err_l)))
+                cs_r = np.concatenate((np.cumsum(err_r[::-1])[::-1], [0.0]))
+                tot_cost = cs_l + cs_r
+                best_j = int(np.argmin(tot_cost))
+                # Step happens right before the first frame of the new speed -> f_lo + best_j - 1
+                f_bounds[idx_s] = max(f_lo, f_lo + best_j - 1)
+
+    # Recompute ultra-clean, zero-blur plateau speed `v_i` strictly inside [f_bounds[i]+3 .. f_bounds[i+1]-3]
+    out: List[Tuple[float, float, float]] = []
+    for idx_s in range(K):
+        a_f, b_f = f_bounds[idx_s], f_bounds[idx_s + 1]
+        pad = min(4, max(0, (b_f - a_f) // 8))
+        sub = v_frame[a_f + pad : max(a_f + pad + 1, b_f - pad)]
+        ok = sub[~np.isnan(sub)]
+        v_clean = float(np.median(ok)) if len(ok) >= 3 else float(np.median(merged[idx_s][2]))
+        out.append((a_f * (1000.0 / fps), b_f * (1000.0 / fps), v_clean))
+    return out
+
+
+def extract_chart_from_video(
+    video_path: Path,
+    mode: str = "4B",
+    roi: Optional[Dict[str, float]] = None,
+    base_bpm: Optional[float] = None,
+    detect_side: bool = True,
+    detect_trigger: bool = True,
+    max_subdivision: int = 64,
+    quantize_to_bpm: bool = True,
+    start_sec: Optional[float] = None,
+    end_sec: Optional[float] = None,
+) -> Dict[str, Any]:
+    """
+    Extract notes (main taps, long notes, SL/SR sides, 8B TL/TR triggers) directly from
+    a gameplay recording using FFmpeg ROI streaming + Space-Time Kymograph velocity tracking.
+    """
+    mode = mode.upper()
+    if mode not in ("4B", "5B", "6B", "8B"):
+        mode = "4B"
+    main_count = {"4B": 4, "5B": 5, "6B": 6, "8B": 6}[mode]
+
+    if roi is None:
+        probe = auto_detect_gear_roi(video_path, mode=mode)
+        roi = probe["roi"]
+        info = probe
+    else:
+        info = _get_video_info(video_path)
+
+    w_vid, h_vid, fps = info["width"], info["height"], float(info["fps"])
+    x0 = max(0, min(w_vid - 40, int(round(float(roi["x0"])))))
+    x1 = max(x0 + 40, min(w_vid, int(round(float(roi["x1"])))))
+    y0 = max(0, min(h_vid - 80, int(round(float(roi["y0"])))))
+    y_judge_px = max(y0 + 80, min(h_vid - 2, int(round(float(roi["y_judge"])))))
+
+    cw = x1 - x0
+    # Crop slightly past y_judge so notes crossing the judgment line stay cleanly visible
+    y_crop_end = min(h_vid, y_judge_px + max(8, int(round((y_judge_px - y0) * 0.02))))
+    ch = y_crop_end - y0
+    y_judge_rel = float(y_judge_px - y0)
+
+    # Target downsampled ROI height ~520..600px (2x speed & noise smoothing with ~0.4ms precision)
+    scale_y = max(1.0, ch / 560.0)
+    scale_x = max(1.0, cw / 360.0)
+    ch_ds = max(160, int(round(ch / scale_y)))
+    cw_ds = max(80, int(round(cw / scale_x)))
+    y_judge_ds = y_judge_rel * (ch_ds / float(ch))
+
+    # Compute main lane inner X slices & inter-lane gap slices (in downsampled cw_ds coordinates)
+    lane_w_ds = cw_ds / float(main_count)
+    lane_slices: List[Tuple[str, int, int]] = []
+    for i in range(main_count):
+        ax = int(round((i + 0.18) * lane_w_ds))
+        bx = max(ax + 2, int(round((i + 0.82) * lane_w_ds)))
+        lane_slices.append((str(i + 1), ax, bx))
+
+    # Inter-lane gap slices cleanly isolate half-width Side (SL/SR) & 8B Trigger (TL/TR) notes!
+    # Keep gap probe very narrow (center ~3px of the inter-lane gap) so it never touches adjacent main lanes.
+    # For 8B (6 main lanes), also probe the inner gap (L2|L3 for TL, L4|L5 for TR) so a simultaneous
+    # white tap on L1/L6 never masks the trigger head!
+    gap_slices: List[Tuple[str, int, int]] = []
+    lx_div = int(round(1.0 * lane_w_ds))
+    gw = max(1, int(round(lane_w_ds * 0.018)))
+    gap_slices.append(("L", max(0, lx_div - gw), min(cw_ds, lx_div + gw + 1)))
+    rx_div = int(round((main_count - 1.0) * lane_w_ds))
+    gap_slices.append(("R", max(0, rx_div - gw), min(cw_ds, rx_div + gw + 1)))
+    if mode == "8B":
+        lx2_div = int(round(2.0 * lane_w_ds))
+        rx2_div = int(round((main_count - 2.0) * lane_w_ds))
+        gap_slices.append(("L2", max(0, lx2_div - gw), min(cw_ds, lx2_div + gw + 1)))
+        gap_slices.append(("R2", max(0, rx2_div - gw), min(cw_ds, rx2_div + gw + 1)))
+
+    # Stream cropped & scaled frames directly from bundled FFmpeg
+    ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+    cmd = [
+        ffmpeg, "-v", "error", "-i", str(video_path),
+        "-vf", f"crop={cw}:{ch}:{x0}:{y0},scale={cw_ds}:{ch_ds}:flags=area",
+        "-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1",
+    ]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=cw_ds * ch_ds * 3 * 4)
+    frame_bytes = cw_ds * ch_ds * 3
+
+    kymo_main: Dict[str, List[np.ndarray]] = {k: [] for k, _, _ in lane_slices}
+    kymo_gap: Dict[str, List[np.ndarray]] = {k: [] for k, _, _ in gap_slices}
+    assert proc.stdout is not None
+    try:
+        while True:
+            raw = proc.stdout.read(frame_bytes)
+            if len(raw) < frame_bytes:
+                break
+            fr = np.frombuffer(raw, dtype=np.uint8).reshape(ch_ds, cw_ds, 3)
+            for k, ax, bx in lane_slices:
+                kymo_main[k].append(fr[:, ax:bx, :].mean(axis=1).astype(np.float16))
+            for k, ax, bx in gap_slices:
+                kymo_gap[k].append(fr[:, ax:bx, :].mean(axis=1).astype(np.float16))
+    finally:
+        proc.stdout.close()
+        proc.wait()
+
+    T = len(kymo_main["1"])
+    if T < 10:
+        raise ValueError("영상에서 충분한 프레임을 읽지 못했습니다.")
+
+    lanes_arr = {k: np.stack(v, axis=0).astype(np.float32) for k, v in kymo_main.items()}
+    gaps_arr = {k: np.stack(v, axis=0).astype(np.float32) for k, v in kymo_gap.items()}
+    Y = ch_ds
+
+    # 1. Detect pixel-duplicate frames (common in 30fps Windows Snipping Tool recordings)
+    is_dup = np.zeros(T, dtype=bool)
+    lane_keys = [str(i + 1) for i in range(main_count)]
+    for t in range(1, T):
+        md = max(float(np.max(np.abs(lanes_arr[k][t] - lanes_arr[k][t - 1]))) for k in lane_keys)
+        if md < 4.0:
+            is_dup[t] = True
+    unique_ts = np.where(~is_dup)[0]
+    if len(unique_ts) < 8:
+        unique_ts = np.arange(T)
+
+    # 2. Temporal median background subtraction per lane + Automatic Gameplay Window (Intro/Outro Trim!)
+    bg_slice_idx = unique_ts[int(len(unique_ts) * 0.10) : max(1, int(len(unique_ts) * 0.80)) : max(1, len(unique_ts) // 80)]
+    if len(bg_slice_idx) < 5:
+        bg_slice_idx = unique_ts[:: max(1, len(unique_ts) // 30)]
+
+    lane_bgs: Dict[str, np.ndarray] = {}
+    frac_diff_all = np.zeros(T, dtype=np.float32)
+    near_bg_all = np.zeros(T, dtype=np.float32)
+    dark_diff_all = np.zeros(T, dtype=np.float32)
+    note_wall_frac = np.zeros(T, dtype=np.float32)
+    for k in lane_keys:
+        arr = lanes_arr[k]
+        bg = np.median(arr[bg_slice_idx], axis=0)
+        lane_bgs[k] = bg
+        diff = np.max(np.abs(arr - bg[None, :, :]), axis=2)
+        frac_diff_all += (diff > 45.0).mean(axis=1) / float(main_count)
+        near_bg_all += (diff < 18.0).mean(axis=1) / float(main_count)
+        # During gameplay, notes are brighter than dark gear bg; result/fade/menu makes bg pixels darker!
+        luma_d = arr.mean(axis=2) - bg.mean(axis=1)[None, :]
+        dark_diff_all += (luma_d < -15.0).mean(axis=1) / float(main_count)
+        # Track vivid green Side (SL+SR) or crimson/magenta 8B Trigger (TL+TR) full-screen long-note walls
+        # so multi-second ending/mid-song walls are never mistaken for loading/result screens!
+        b_c, g_c, r_c = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
+        is_g_wall = (g_c > 145.0) & (g_c > b_c + 8.0) & (r_c < 100.0) & ((g_c - r_c) > 75.0)
+        is_r_wall = (mode == "8B") & (r_c > 125.0) & (g_c < 110.0) & ((r_c - g_c) > 65.0) & ((r_c - b_c) > 15.0)
+        note_wall_frac += (is_g_wall | is_r_wall).mean(axis=1) / float(main_count)
+
+    # Detect non-gameplay frames (lobby / song-loading jacket / black fade / CLEAR / result screen)
+    # Real gameplay exposes bare gear background matching `bg` within +-18, whereas loading jackets /
+    # lobbies / result screens stay off-background (`near_bg_all < 0.25`) continuously.
+    sust_win = max(6, int(round(fps * 0.45)))
+    high_frac = ((frac_diff_all > 0.68) & (note_wall_frac < 0.35)).astype(np.float32)
+    sust_high = np.convolve(high_frac, np.ones(sust_win, dtype=np.float32) / float(sust_win), mode="same") > 0.80
+    low_bg = ((near_bg_all < 0.25) & (note_wall_frac < 0.35)).astype(np.float32)
+    sust_low_bg = np.convolve(low_bg, np.ones(sust_win, dtype=np.float32) / float(sust_win), mode="same") > 0.70
+    is_gameplay = ((dark_diff_all <= 0.12) & (~sust_high) & (~sust_low_bg)) | (note_wall_frac >= 0.40)
+    # Bridge brief <= 2.2s full-screen long-note / side-track walls inside gameplay (never bridges intro/outro!)
+    gp_runs = _find_runs_1d(is_gameplay, min_len=max(10, int(round(fps * 1.0))))
+    merged_gp: List[Tuple[int, int]] = []
+    bridge_gap = max(12, int(round(fps * 2.2)))
+    for s, e in gp_runs:
+        if merged_gp and (s - merged_gp[-1][1]) <= bridge_gap:
+            merged_gp[-1] = (merged_gp[-1][0], e)
+        else:
+            merged_gp.append((s, e))
+
+    if merged_gp:
+        auto_t0, auto_t1 = max(merged_gp, key=lambda r: r[1] - r[0])
+        # Tighten exact fade-in / fade-out boundary frames where gear is still blending with loading/result screen
+        while auto_t0 < auto_t1 and near_bg_all[auto_t0] < 0.35 and note_wall_frac[auto_t0] < 0.30:
+            auto_t0 += 1
+        while auto_t1 > auto_t0 and near_bg_all[auto_t1] < 0.35 and note_wall_frac[auto_t1] < 0.30:
+            auto_t1 -= 1
+    else:
+        auto_t0, auto_t1 = 0, T - 1
+
+    # Combine automatic gameplay bounds with optional manual start_sec / end_sec trim
+    trim_t0 = auto_t0
+    trim_t1 = auto_t1
+    if start_sec is not None and float(start_sec) > 0.0:
+        trim_t0 = max(0, min(T - 1, int(round(float(start_sec) * fps))))
+    if end_sec is not None and float(end_sec) > 0.0:
+        trim_t1 = max(trim_t0 + 1, min(T - 1, int(round(float(end_sec) * fps))))
+
+    # Recompute clean temporal median bg strictly inside [trim_t0, trim_t1]
+    valid_u = unique_ts[(unique_ts >= trim_t0) & (unique_ts <= trim_t1)]
+    if len(valid_u) >= 8:
+        bg_slice_idx = valid_u[:: max(1, len(valid_u) // 80)]
+        unique_ts = valid_u
+
+    masks_main: Dict[str, np.ndarray] = {}
+    diffs_main: Dict[str, np.ndarray] = {}
+    for k in lane_keys:
+        arr = lanes_arr[k]
+        bg = np.median(arr[bg_slice_idx], axis=0)
+        diff = np.max(np.abs(arr - bg[None, :, :]), axis=2)
+        b_c, g_c, r_c = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
+        # Exclude bright green/mint Side track bodies and crimson/magenta 8B trigger bodies (incl. AA borders) from main lanes
+        is_green_side = (g_c > 145.0) & (g_c > b_c + 8.0) & (r_c < 100.0) & ((g_c - r_c) > 75.0)
+        is_red_trig = (mode == "8B") & (r_c > 115.0) & (g_c < 115.0) & ((r_c - g_c) > 55.0) & ((r_c - b_c) > 15.0)
+        m_k = (diff > 55.0) & (~is_green_side) & (~is_red_trig)
+        if trim_t0 > 0:
+            m_k[:trim_t0, :] = False
+        if trim_t1 + 1 < T:
+            m_k[trim_t1 + 1 :, :] = False
+        masks_main[k] = m_k
+        diffs_main[k] = diff
+
+    masks_side: Dict[str, np.ndarray] = {}
+    diffs_side: Dict[str, np.ndarray] = {}
+    masks_trig: Dict[str, np.ndarray] = {}
+    diffs_trig: Dict[str, np.ndarray] = {}
+    for side_key, side_name, trig_name in [("L", "SL", "TL"), ("R", "SR", "TR")]:
+        arr = gaps_arr[side_key]
+        bg = np.median(arr[bg_slice_idx], axis=0)
+        diff = np.max(np.abs(arr - bg[None, :, :]), axis=2)
+        b_c, g_c, r_c = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
+        if detect_side:
+            # Side tracks in DJMAX skins are vivid green/mint (G > B and G >> R), 100% disjoint from Cyan/White/Gold/Red
+            is_red = (r_c > 125.0) & (g_c < 115.0) & ((r_c - g_c) > 60.0) & ((r_c - b_c) > 15.0)
+            ms = (diff > 45.0) & (g_c > b_c + 8.0) & ((g_c - r_c) > 65.0) & (r_c < 105.0) & (~is_red)
+            if trim_t0 > 0:
+                ms[:trim_t0, :] = False
+            if trim_t1 + 1 < T:
+                ms[trim_t1 + 1 :, :] = False
+            masks_side[side_name] = ms
+            diffs_side[side_name] = diff
+        if mode == "8B" and detect_trigger:
+            mt = (diff > 45.0) & (r_c > 125.0) & (g_c < 115.0) & ((r_c - g_c) > 65.0) & ((r_c - b_c) > 20.0)
+            diff_tr = np.where(mt, diff, 0.0)
+            alt_key = side_key + "2"
+            if alt_key in gaps_arr:
+                arr2 = gaps_arr[alt_key]
+                bg2 = np.median(arr2[bg_slice_idx], axis=0)
+                diff2 = np.max(np.abs(arr2 - bg2[None, :, :]), axis=2)
+                b2, g2, r2 = arr2[:, :, 0], arr2[:, :, 1], arr2[:, :, 2]
+                mt2 = (diff2 > 45.0) & (r2 > 125.0) & (g2 < 115.0) & ((r2 - g2) > 65.0) & ((r2 - b2) > 20.0)
+                mt = mt | mt2
+                diff_tr = np.maximum(diff_tr, np.where(mt2, diff2, 0.0))
+            # Also union crimson/magenta trigger pixels across all 3 spanned main lanes (L1..L3 for TL, L4..L6 for TR)
+            # so a simultaneous blue long note + white tap on 2 lanes can NEVER split a trigger long note!
+            span_lanes = ("1", "2", "3") if side_key == "L" else ("4", "5", "6")
+            for sk_ln in span_lanes:
+                if sk_ln in lanes_arr:
+                    arr_l = lanes_arr[sk_ln]
+                    diff_l = diffs_main[sk_ln]
+                    b_l, g_l, r_l = arr_l[:, :, 0], arr_l[:, :, 1], arr_l[:, :, 2]
+                    mt_l = (diff_l > 45.0) & (r_l > 125.0) & (g_l < 115.0) & ((r_l - g_l) > 65.0) & ((r_l - b_l) > 20.0)
+                    mt = mt | mt_l
+                    diff_tr = np.maximum(diff_tr, np.where(mt_l, diff_l, 0.0))
+            if trim_t0 > 0:
+                mt[:trim_t0, :] = False
+            if trim_t1 + 1 < T:
+                mt[trim_t1 + 1 :, :] = False
+            masks_trig[trig_name] = mt
+            diffs_trig[trig_name] = diff_tr
+
+    # Pre-extract 1D runs with sub-pixel edge interpolation for all frames
+    min_run_px = max(4, int(round(Y * 0.01)))
+    runs_main = {
+        k: [_find_runs_1d_subpixel(masks_main[k][t], min_run_px, diffs_main[k][t], 55.0) for t in range(T)]
+        for k in lane_keys
+    }
+    runs_side = {
+        k: [_find_runs_1d_subpixel(m[t], min_run_px, diffs_side[k][t], 45.0) for t in range(T)]
+        for k, m in masks_side.items()
+    }
+    runs_trig = {
+        k: [_find_runs_1d_subpixel(m[t], min_run_px, diffs_trig[k][t], 45.0) for t in range(T)]
+        for k, m in masks_trig.items()
+    }
+
+    # 3. Auto-estimate nominal scroll velocity v_nom (px per 1/fps frame)
+    max_dy = min(180, Y // 3)
+    scores = np.zeros(max_dy, dtype=np.float64)
+    step_cc = max(1, len(unique_ts) // 350)
+    for idx in range(0, len(unique_ts) - 1, step_cc):
+        t1, t2 = int(unique_ts[idx]), int(unique_ts[idx + 1])
+        dt = t2 - t1
+        if dt > 2:
+            continue
+        for k in lane_keys:
+            a = masks_main[k][t1].astype(np.float32)
+            b = masks_main[k][t2].astype(np.float32)
+            if a.sum() < 10 or b.sum() < 10:
+                continue
+            for dy in range(4, max_dy):
+                scores[dy] += float(np.dot(a[:-dy], b[dy:])) / float(dt)
+    v_nom = float(np.argmax(scores[4:]) + 4) if float(scores[4:].max()) > 0 else 20.0
+
+    # 4. Compute exact per-step consensus dy AND local sliding-window velocity v_local(t)
+    frame_dy = np.full(T, v_nom, dtype=np.float32)
+    step_v_pairs: List[Tuple[int, float]] = []
+    prev_t = int(unique_ts[0])
+    for t_val in unique_ts[1:]:
+        t = int(t_val)
+        dt = t - prev_t
+        cands: List[float] = []
+        if dt <= 3:
+            for k in lane_keys:
+                r1 = runs_main[k][prev_t]
+                r2 = runs_main[k][t]
+                if not r1 or not r2:
+                    continue
+                for _yt1, yb1, _yt1f, yb1f in r1:
+                    if yb1 >= Y - 8:
+                        continue
+                    for _yt2, yb2, _yt2f, yb2f in r2:
+                        if yb2 >= Y - 8:
+                            continue
+                        dy = float(yb2f - yb1f)
+                        if 0.20 * v_nom * dt <= dy <= 2.6 * v_nom * dt:
+                            cands.append(dy)
+        if cands:
+            med_dy = float(np.median(cands))
+            frame_dy[t] = med_dy
+        else:
+            frame_dy[t] = v_nom * dt
+        prev_t = t
+
+    # Measure robust multi-frame velocity v_local over ~0.16s spans (cancels 30fps phase jitter!)
+    span = max(4, int(round(fps * 0.16)))  # ~5 frames at 30fps, ~10 frames at 60fps
+    for t in range(0, T - span):
+        if is_dup[t] or is_dup[t + span]:
+            continue
+        for k in lane_keys:
+            r1 = runs_main[k][t]
+            r2 = runs_main[k][t + span]
+            if not r1 or not r2:
+                continue
+            for _yt1, yb1, _yt1f, yb1f in r1:
+                if yb1 > Y - v_nom * span * 0.85:
+                    continue
+                for _yt2, yb2, _yt2f, yb2f in r2:
+                    if yb2 >= Y - 8:
+                        continue
+                    v_cand = (yb2f - yb1f) / float(span)
+                    if 0.25 * v_nom <= v_cand <= 3.0 * v_nom:
+                        step_v_pairs.append((t + span // 2, v_cand))
+
+    v_times = np.array([p[0] for p in step_v_pairs], dtype=np.float64) if step_v_pairs else np.array([0.0])
+    v_vals = np.array([p[1] for p in step_v_pairs], dtype=np.float64) if step_v_pairs else np.array([v_nom])
+    v_global = float(np.median(v_vals)) if len(v_vals) > 0 else v_nom
+
+    def local_velocity_at(t_center: float) -> float:
+        if len(v_times) < 5:
+            return v_global
+        win = max(45.0, fps * 2.5)
+        lo = int(np.searchsorted(v_times, t_center - win, side="left"))
+        hi = int(np.searchsorted(v_times, t_center + win, side="right"))
+        if hi - lo >= 8:
+            return float(np.median(v_vals[lo:hi]))
+        return v_global
+
+    # 4b. Sub-pixel Scroll-Tape Frame Clock t_true[t]:
+    # Screen recorders (especially 30fps Windows Snipping Tool) bounce between 0, 2, 3, 4 game ticks per frame
+    # (creating ±16.7ms capture phase jumps even in CFR MP4s). Measuring exact sub-pixel consensus dy(t) between
+    # adjacent frames reconstructs the true game-engine scroll clock to ~0.15ms precision!
+    has_main_notes = np.zeros(T, dtype=bool)
+    for t in range(trim_t0, trim_t1 + 1):
+        has_main_notes[t] = any(len(runs_main[k][t]) > 0 for k in lane_keys)
+
+    dy_exact = np.full(T, np.nan, dtype=np.float64)
+    for t in range(max(1, trim_t0 + 1), trim_t1 + 1):
+        if not (has_main_notes[t - 1] and has_main_notes[t]):
+            continue
+        if is_dup[t]:
+            dy_exact[t] = 0.0
+            continue
+        dys_f: List[float] = []
+        for k in lane_keys:
+            r1 = runs_main[k][t - 1]
+            r2 = runs_main[k][t]
+            if not r1 or not r2:
+                continue
+            for _yt1, yb1, _yt1f, yb1f in r1:
+                if not (6 < yb1 < Y - 8):
+                    continue
+                for _yt2, yb2, _yt2f, yb2f in r2:
+                    if not (6 < yb2 < Y - 8):
+                        continue
+                    dy = yb2f - yb1f
+                    if 0.22 * v_global <= dy <= 3.5 * v_global:
+                        dys_f.append(dy)
+        if dys_f:
+            arr_d = np.array(dys_f, dtype=np.float64)
+            best_c = 0
+            best_v = np.nan
+            for v_c in arr_d:
+                in_c = arr_d[np.abs(arr_d - v_c) <= 2.0]
+                if len(in_c) > best_c:
+                    best_c = len(in_c)
+                    best_v = float(np.median(in_c))
+            if best_c >= 2 or (best_c == 1 and abs(best_v - v_global) < 0.75 * v_global):
+                dy_exact[t] = best_v
+
+    valid_dy = ~np.isnan(dy_exact)
+    seg_slopes: List[Tuple[int, int, float]] = []
+    t_cur = trim_t0
+    while t_cur <= trim_t1:
+        if not valid_dy[t_cur]:
+            t_cur += 1
+            continue
+        t_s = t_cur
+        while t_cur <= trim_t1 and valid_dy[t_cur]:
+            t_cur += 1
+        seg_len = t_cur - t_s
+        if seg_len >= max(40, int(round(fps * 1.5))):
+            s_loc = np.cumsum(dy_exact[t_s:t_cur])
+            slope_s, _ = np.polyfit(np.arange(seg_len, dtype=np.float64), s_loc, 1)
+            if slope_s > 0.25 * v_global:
+                seg_slopes.append((t_s, t_cur, float(slope_s)))
+
+    # Check if scroll speed is constant across gameplay (non-SOFLAN) so scroll-tape clock is 100% distortion-free
+    use_scroll_tape = False
+    v_tape = v_global
+    t_true = np.arange(T, dtype=np.float64)
+    if seg_slopes:
+        v_tape = float(np.average([s for _, _, s in seg_slopes], weights=[e - s0 for s0, e, _ in seg_slopes]))
+        max_seg_dev = max(abs(s - v_tape) / max(1.0, v_tape) for _, _, s in seg_slopes)
+        # Check windowed-median local velocities sampled across gameplay (immune to raw pair outliers, catches true SOFLAN)
+        sample_ts = np.linspace(trim_t0 + 30, max(trim_t0 + 31, trim_t1 - 30), 18)
+        loc_vs = [local_velocity_at(float(st)) for st in sample_ts]
+        soflan_spread = (float(np.percentile(loc_vs, 90)) - float(np.percentile(loc_vs, 10))) / max(1.0, v_tape)
+        if max_seg_dev < 0.020 and soflan_spread < 0.022:
+            use_scroll_tape = True
+            phi = np.zeros(T, dtype=np.float64)
+            t_cur = trim_t0
+            while t_cur <= trim_t1:
+                if not valid_dy[t_cur]:
+                    t_cur += 1
+                    continue
+                t_s = t_cur
+                while t_cur <= trim_t1 and valid_dy[t_cur]:
+                    t_cur += 1
+                pr = np.cumsum(dy_exact[t_s:t_cur] - v_tape)
+                pr_centered = pr - float(np.median(pr))
+                # Real CFR recorder jitter stays within +-2.0 frames; larger drift means noisy BGA/occlusion corrupted cumsum
+                if float(np.max(np.abs(pr_centered))) / max(1.0, v_tape) <= 2.0:
+                    phi[t_s:t_cur] = pr_centered
+            t_true = np.arange(T, dtype=np.float64) + (phi / max(1.0, v_tape))
+
+    # 4c. On SOFLAN videos (not use_scroll_tape), pre-compute exact 1-frame speed plateaus
+    # and integrate the exact piecewise scroll tape S_pw[t] so notes & long-note tails crossing
+    # abrupt BPM jumps (e.g. 146 -> 230 BPM mid-flight) project to y_judge with ~1ms accuracy!
+    pre_plateaus: List[Tuple[float, float, float]] = []
+    S_pw: Optional[np.ndarray] = None
+    S_pw_idx: Optional[np.ndarray] = None
+    if not use_scroll_tape:
+        active_frs = np.where(has_main_notes)[0]
+        if len(active_frs) >= 10:
+            fa_0 = max(trim_t0, int(active_frs[0]))
+            fa_1 = min(trim_t1, int(active_frs[-1]))
+            pre_plateaus = _detect_video_soflan_plateaus(
+                v_times, v_vals, fa_0, max(fa_0 + 10, fa_1), fps, v_global,
+                dy_exact=dy_exact, is_dup=is_dup,
+            )
+            if len(pre_plateaus) >= 2:
+                pad_f = int(round(fps * 3.0))
+                v_pw = np.full(T + pad_f, pre_plateaus[-1][2], dtype=np.float64)
+                for p_idx, (ps_ms, pe_ms, pv) in enumerate(pre_plateaus):
+                    f_a = 0 if p_idx == 0 else max(0, min(T + pad_f, int(round(ps_ms * fps / 1000.0))))
+                    f_b = (T + pad_f) if (p_idx + 1 == len(pre_plateaus)) else max(f_a, min(T + pad_f, int(round(pe_ms * fps / 1000.0))))
+                    v_pw[f_a:f_b] = max(0.5, float(pv))
+                # Inside continuous acceleration/deceleration ramps (where real `dy_exact` smoothly
+                # deviates from coarse `v_pw` over a sustained >=0.2s span), track 9-frame median `dy_exact`
+                # so mid-ramp notes project to `y_judge_ds` to ~1ms without touching crisp 1-frame step SOFLANs.
+                ok_dy = (~np.isnan(dy_exact)) & (dy_exact > 0.5) & (dy_exact < 80.0)
+                if int(ok_dy.sum()) >= 20:
+                    idx_all = np.arange(T, dtype=np.float64)
+                    v_dy_filled = np.interp(idx_all, idx_all[ok_dy], dy_exact[ok_dy])
+                    pad4 = np.pad(v_dy_filled, (4, 4), mode="edge")
+                    v_dy_med = np.median(np.lib.stride_tricks.sliding_window_view(pad4, 9), axis=1)
+                    dev_mask = np.abs(v_dy_med - v_pw[:T]) > np.maximum(0.8, 0.035 * v_pw[:T])
+                    min_ramp_fr = max(8, int(round(fps * 0.2)))
+                    d_i = 0
+                    while d_i < T:
+                        if not dev_mask[d_i]:
+                            d_i += 1
+                            continue
+                        d_j = d_i
+                        while d_j < T and dev_mask[d_j]:
+                            d_j += 1
+                        if (d_j - d_i) >= min_ramp_fr:
+                            r_a = max(0, d_i - 6)
+                            r_b = min(T, d_j + 6)
+                            v_pw[r_a:r_b] = np.maximum(0.5, v_dy_med[r_a:r_b])
+                        d_i = d_j
+                S_pw = np.concatenate(([0.0], np.cumsum(v_pw)))
+                S_pw_idx = np.arange(len(S_pw), dtype=np.float64)
+
+    # 5. Velocity-linked multi-frame note tracker
+    shared_tap_h: List[float] = []
+
+    def track_stream(
+        runs_by_t: List[List[Tuple[int, int, float, float]]],
+        lane_name: str,
+        role: str,
+        ref_tap_h: Optional[float] = None,
+    ) -> List[Dict[str, Any]]:
+        active: List[Dict[str, Any]] = []
+        finished: List[Dict[str, Any]] = []
+        prev_u = int(unique_ts[0])
+        # Notes clip/disappear right at the judgment line (y_judge_ds), which sits ~12px above crop bottom Y!
+        y_bot_clip = min(float(Y - 6), float(y_judge_ds) - 3.0)
+
+        for u_idx, t_val in enumerate(unique_ts):
+            t = int(t_val)
+            dt = t - prev_u
+            dy_step = float(frame_dy[t]) if dt <= 3 else (v_global * dt)
+            runs = runs_by_t[t]
+            used = [False] * len(runs)
+            still_active: List[Dict[str, Any]] = []
+
+            for tr in active:
+                age = t - tr["last_t"]
+                u_age = u_idx - tr["last_u_idx"]
+                is_full_span = (tr["last_yt"] <= 6 and tr["last_yb"] >= y_bot_clip - 6.0)
+                # Full-screen solid long notes look pixel-identical across frames, causing `is_dup`
+                # to skip many raw frames until the tail appears — use unique-frame age for those!
+                if (u_age > 4) or ((not is_full_span) and age > 4):
+                    finished.append(tr)
+                    continue
+                if use_scroll_tape:
+                    pred_shift = max(1.0, float((t_true[t] - t_true[tr["last_t"]]) * v_tape))
+                else:
+                    pred_shift = dy_step if tr["last_t"] == prev_u else (v_global * age)
+                pred_yb = tr["last_yb"] + pred_shift
+                pred_yt = tr["last_yt"] + pred_shift
+                tol = max(12.0, 0.35 * pred_shift)
+                best_j = -1
+                best_err = 1e9
+                for j, (yt, yb, yt_f, yb_f) in enumerate(runs):
+                    if used[j]:
+                        continue
+                    if tr["last_yb"] < y_bot_clip - 2.0 and yb_f < y_bot_clip:
+                        err = abs(yb_f - pred_yb)
+                    elif tr["last_yt"] <= 6 and (tr["last_yb"] >= y_bot_clip - 6.0 or pred_yb >= y_bot_clip - 4.0) and yb_f >= y_bot_clip - 4.0:
+                        # Long note spanning top-to-judgment-line (including head-crossing & post-dup tail entry!)
+                        tail_lim = max(14.0, 2.5 * (v_tape if use_scroll_tape else v_global)) if is_full_span else max(14.0, 2.5 * pred_shift)
+                        err = 0.0 if yt <= tail_lim else 1e9
+                    else:
+                        err = abs(yt_f - pred_yt)
+                    if err < tol and err < best_err:
+                        best_err = err
+                        best_j = j
+
+                if best_j >= 0:
+                    yt, yb, yt_f, yb_f = runs[best_j]
+                    used[best_j] = True
+                    if 6 < yb_f < y_bot_clip:
+                        tr["obs_bot"].append((t, yb_f))
+                    if 6 < yt_f < y_bot_clip:
+                        tr["obs_top"].append((t, yt_f))
+                    vis_h = yb_f - yt_f + 1.0
+                    tr["max_vis_h"] = max(tr["max_vis_h"], vis_h)
+                    if 6 < yt and yb_f < y_bot_clip:
+                        tr["heights"].append(vis_h)
+                    tr["last_t"] = t
+                    tr["last_u_idx"] = u_idx
+                    tr["last_yt"] = yt_f
+                    tr["last_yb"] = yb_f
+                    still_active.append(tr)
+                else:
+                    if (not is_full_span) and (tr["last_yb"] + pred_shift > Y + 8):
+                        finished.append(tr)
+                    elif u_age <= 2:
+                        still_active.append(tr)
+                    else:
+                        finished.append(tr)
+
+            active = still_active
+            for j, (yt, yb, yt_f, yb_f) in enumerate(runs):
+                if used[j]:
+                    continue
+                if yt > Y * 0.72:
+                    continue
+                active.append({
+                    "obs_bot": [(t, yb_f)] if (6 < yb_f < y_bot_clip) else [],
+                    "obs_top": [(t, yt_f)] if (6 < yt_f < y_bot_clip) else [],
+                    "heights": [yb_f - yt_f + 1.0] if (6 < yt and yb_f < y_bot_clip) else [],
+                    "max_vis_h": yb_f - yt_f + 1.0,
+                    "last_t": t,
+                    "last_u_idx": u_idx,
+                    "last_yt": yt_f,
+                    "last_yb": yb_f,
+                })
+            prev_u = t
+
+        finished.extend(active)
+
+        all_h = [float(np.median(tr["heights"])) for tr in finished if len(tr["obs_bot"]) >= 3 and tr["heights"]]
+        if role == "main" and all_h:
+            tap_h = float(np.percentile(all_h, 25))
+            shared_tap_h.append(tap_h)
+        elif ref_tap_h is not None:
+            tap_h = ref_tap_h
+        else:
+            tap_h = float(np.percentile(all_h, 25)) if all_h else max(10.0, Y * 0.05)
+
+        out: List[Dict[str, Any]] = []
+        min_obs = 4
+        for tr in finished:
+            obs_b = tr["obs_bot"]
+            if len(obs_b) < min_obs:
+                continue
+            if obs_b[-1][1] < Y * 0.55:
+                continue
+            # Real falling notes always start in the upper highway and travel downward at note speed;
+            # rejects static countdown key guides ("A S D/L ; '", "LEFT/RIGHT Shift") & gear slide-in sweeps!
+            y_travel = float(obs_b[-1][1] - obs_b[0][1])
+            dt_tr = max(1.0, float(obs_b[-1][0] - obs_b[0][0]))
+            v_tr = y_travel / dt_tr
+            if y_travel < Y * 0.18 or obs_b[0][1] > Y * 0.62:
+                continue
+            if v_tr < max(1.5, 0.15 * v_global) or v_tr > max(55.0, 2.6 * v_global):
+                continue
+
+            if use_scroll_tape:
+                tb_idx = np.array([int(p[0]) for p in obs_b], dtype=np.int64)
+                yb = np.array([p[1] for p in obs_b], dtype=np.float64)
+                # Side track bodies lack a main note's protruding lower bezel (~0.23 * tap_h)
+                y_edge_bias = (0.23 * ref_tap_h) if (role == "side" and ref_tap_h is not None) else 0.0
+                t_hits = t_true[tb_idx] + (y_judge_ds - (yb + y_edge_bias)) / max(1.0, v_tape)
+                t_hit_fr = float(np.median(t_hits))
+                v_use = v_tape
+            elif S_pw is not None and S_pw_idx is not None:
+                # Exact piecewise SOFLAN physics: integrate S_pw(t_obs) + (y_judge - y_obs) across any BPM jumps!
+                tb_idx = np.array([int(p[0]) for p in obs_b], dtype=np.int64)
+                yb = np.array([p[1] for p in obs_b], dtype=np.float64)
+                y_edge_bias = (0.23 * ref_tap_h) if (role == "side" and ref_tap_h is not None) else 0.0
+                s_target = S_pw[tb_idx] + (y_judge_ds - (yb + y_edge_bias))
+                t_hits = np.interp(s_target, S_pw, S_pw_idx)
+                t_hit_fr = float(np.median(t_hits))
+                v_use = float(S_pw[min(len(S_pw) - 1, int(tb_idx[-1]) + 1)] - S_pw[int(tb_idx[-1])])
+            else:
+                # 1-parameter median projection using local consensus velocity
+                t_mid = float(obs_b[-1][0])
+                v_loc = local_velocity_at(t_mid)
+                if v_loc <= 1.0:
+                    continue
+                tb = np.array([p[0] for p in obs_b], dtype=np.float64)
+                yb = np.array([p[1] for p in obs_b], dtype=np.float64)
+                y_edge_bias = (0.23 * ref_tap_h) if (role == "side" and ref_tap_h is not None) else 0.0
+                yb_adj = yb + y_edge_bias
+                n_tail = min(len(tb), max(4, int(round(fps * 0.12))))
+                v_near, c_near = np.polyfit(tb[-n_tail:], yb_adj[-n_tail:], 1)
+                if abs(v_near - v_loc) / max(1.0, v_loc) > 0.06 and 0.25 * v_global < v_near < 3.5 * v_global:
+                    t_hit_fr = (y_judge_ds - c_near) / v_near
+                    v_use = v_near
+                else:
+                    t_hits = tb + (y_judge_ds - yb_adj) / v_loc
+                    t_hit_fr = float(np.median(t_hits))
+                    v_use = v_loc
+
+            t_hit_ms = round(t_hit_fr * (1000.0 / fps), 2)
+            if t_hit_ms < 0:
+                continue
+
+            med_h = float(np.median(tr["heights"])) if tr["heights"] else float(tr["max_vis_h"])
+            max_h = float(tr["max_vis_h"])
+            obs_t = tr["obs_top"]
+            # Genuine long note: visible body taller than 1.28x main tap height (works even for full-screen LNs!)
+            # OR tail persisting >= 4 frames past head.
+            tail_lag = (obs_t[-1][0] - obs_b[-1][0]) if obs_t else 0
+            is_long = (med_h > tap_h * 1.28) or (max_h > tap_h * 1.45) or (len(obs_t) >= min_obs and tail_lag >= 4)
+            end_ms = t_hit_ms
+            if is_long:
+                if len(obs_t) >= 2:
+                    if use_scroll_tape:
+                        tt_idx = np.array([int(p[0]) for p in obs_t], dtype=np.int64)
+                        yt = np.array([p[1] for p in obs_t], dtype=np.float64)
+                        t_end_fr = float(np.median(t_true[tt_idx] + (y_judge_ds - yt) / max(1.0, v_tape)))
+                    elif S_pw is not None and S_pw_idx is not None:
+                        tt_idx = np.array([int(p[0]) for p in obs_t], dtype=np.int64)
+                        yt = np.array([p[1] for p in obs_t], dtype=np.float64)
+                        s_end = S_pw[tt_idx] + (y_judge_ds - yt)
+                        t_end_fr = float(np.median(np.interp(s_end, S_pw, S_pw_idx)))
+                    else:
+                        tt = np.array([p[0] for p in obs_t], dtype=np.float64)
+                        yt = np.array([p[1] for p in obs_t], dtype=np.float64)
+                        v_end = local_velocity_at(float(obs_t[-1][0]))
+                        t_end_fr = float(np.median(tt + (y_judge_ds - yt) / max(1.0, v_end)))
+                    end_ms = round(max(t_hit_ms + 75.0, t_end_fr * (1000.0 / fps)), 2)
+                else:
+                    est_dur = (max(max_h - tap_h, tap_h) / max(1.0, v_use)) * (1000.0 / fps)
+                    end_ms = round(t_hit_ms + max(75.0, est_dur), 2)
+
+            out.append({
+                "id": 0,
+                "lane": lane_name,
+                "role": role,
+                "kind": "long" if (is_long and end_ms > t_hit_ms + 40.0) else "tap",
+                "time_ms": t_hit_ms,
+                "end_time_ms": end_ms if (is_long and end_ms > t_hit_ms + 40.0) else t_hit_ms,
+                "measure": 0,
+                "pos": 0.0,
+                "raw_pos": 0.0,
+                "subdivision": 4,
+                "duration": 0.0,
+            })
+
+        # Deduplicate rare double-detections within 35ms AND merge any split long-note fragments
+        # whose start falls inside an active long note on the exact same lane!
+        out.sort(key=lambda x: x["time_ms"])
+        deduped: List[Dict[str, Any]] = []
+        for n in out:
+            if deduped:
+                prev = deduped[-1]
+                if abs(n["time_ms"] - prev["time_ms"]) < 35.0:
+                    if n["kind"] == "long" and prev["kind"] != "long":
+                        deduped[-1] = n
+                    elif n["kind"] == "long" and prev["kind"] == "long":
+                        prev["end_time_ms"] = max(prev["end_time_ms"], n["end_time_ms"])
+                    continue
+                # A second note cannot begin on the same lane while a long note is still being held;
+                # for 8B triggers (spanning 3 main lanes), also bridge <= 30ms 3-lane chord occlusions.
+                ln_gap_tol = 30.0 if (role == "trigger" and n["kind"] == "long") else -18.0
+                if prev["kind"] == "long" and n["time_ms"] < prev["end_time_ms"] + ln_gap_tol:
+                    if n["kind"] == "long":
+                        prev["end_time_ms"] = max(prev["end_time_ms"], n["end_time_ms"])
+                    continue
+            deduped.append(n)
+        return deduped
+
+    parsed_notes: List[Dict[str, Any]] = []
+    for k in lane_keys:
+        parsed_notes.extend(track_stream(runs_main[k], k, "main"))
+    main_tap_ref = float(np.median(shared_tap_h)) if shared_tap_h else None
+    for s_name, s_runs in runs_side.items():
+        parsed_notes.extend(track_stream(s_runs, s_name, "side", ref_tap_h=main_tap_ref))
+    for t_name, t_runs in runs_trig.items():
+        parsed_notes.extend(track_stream(t_runs, t_name, "trigger", ref_tap_h=main_tap_ref))
+
+    parsed_notes.sort(key=lambda x: (x["time_ms"], x["lane"]))
+    # Drop any spurious notes whose projected hit time falls outside trimmed gameplay window
+    trim_start_ms = (trim_t0 / fps) * 1000.0
+    trim_end_ms = (trim_t1 / fps) * 1000.0 + 180.0
+    parsed_notes = [n for n in parsed_notes if (trim_start_ms - 80.0) <= n["time_ms"] <= trim_end_ms]
+
+    # 5b. Auto-calibrate Side / Trigger head-edge bias relative to simultaneous Main notes
+    # (Side track bodies lack the main note's protruding lower cap, shifting their bottom edge by ~+6ms)
+    main_ts_ref = np.array([n["time_ms"] for n in parsed_notes if n["role"] == "main"], dtype=np.float64)
+    if len(main_ts_ref) >= 10:
+        for role_cal in ("side", "trigger"):
+            role_notes = [n for n in parsed_notes if n["role"] == role_cal]
+            if len(role_notes) < 2:
+                continue
+            deltas_cal: List[float] = []
+            for rn in role_notes:
+                idx_m = int(np.searchsorted(main_ts_ref, rn["time_ms"]))
+                best_dt = 1e9
+                for cand_i in (idx_m - 1, idx_m):
+                    if 0 <= cand_i < len(main_ts_ref):
+                        dt_m = rn["time_ms"] - float(main_ts_ref[cand_i])
+                        if abs(dt_m) < abs(best_dt):
+                            best_dt = dt_m
+                if abs(best_dt) <= 18.0:
+                    deltas_cal.append(best_dt)
+            if len(deltas_cal) >= 2:
+                bias_ms = float(np.median(deltas_cal))
+                spread_cal = float(np.median(np.abs(np.array(deltas_cal) - bias_ms)))
+                if 2.0 <= abs(bias_ms) <= 16.0 and spread_cal <= 2.5:
+                    for rn in role_notes:
+                        rn["time_ms"] = round(max(0.0, rn["time_ms"] - bias_ms), 2)
+                        rn["end_time_ms"] = round(max(rn["time_ms"], rn["end_time_ms"] - bias_ms), 2)
+        parsed_notes.sort(key=lambda x: (x["time_ms"], x["lane"]))
+
+    # 6. Align simultaneous chord notes within <= 4.5ms to their mean timestamp (removes sub-pixel quantization)
+    i = 0
+    while i < len(parsed_notes):
+        j = i + 1
+        while j < len(parsed_notes) and (parsed_notes[j]["time_ms"] - parsed_notes[i]["time_ms"]) <= 4.5:
+            j += 1
+        if j - i > 1:
+            avg_t = round(float(np.mean([parsed_notes[k]["time_ms"] for k in range(i, j)])), 2)
+            for k in range(i, j):
+                dt_shift = avg_t - parsed_notes[k]["time_ms"]
+                parsed_notes[k]["time_ms"] = avg_t
+                if parsed_notes[k]["kind"] == "long":
+                    parsed_notes[k]["end_time_ms"] = round(parsed_notes[k]["end_time_ms"] + dt_shift, 2)
+                else:
+                    parsed_notes[k]["end_time_ms"] = avg_t
+        i = j
+
+    # 7. Estimate BPM + offset + automatic video SOFLAN (BPM changes from exact 1-frame scroll speed plateaus!)
+    detected_bpm_changes: List[Dict[str, Any]] = []
+    plateaus: List[Tuple[float, float, float]] = []
+    if not use_scroll_tape and parsed_notes:
+        # Restrict SOFLAN plateau scan strictly to the active note window (first note .. last note)
+        # so empty pre-song / post-song frames before the opening note can never create a bogus M0.125 plateau!
+        first_n_fr = max(trim_t0, int(math.floor(parsed_notes[0]["time_ms"] * fps / 1000.0)) - int(round(fps * 0.25)))
+        last_n_fr = min(trim_t1, int(math.ceil(parsed_notes[-1]["end_time_ms"] * fps / 1000.0)) + int(round(fps * 0.25)))
+        plateaus = _detect_video_soflan_plateaus(
+            v_times, v_vals, first_n_fr, max(first_n_fr + 10, last_n_fr), fps, v_global,
+            dy_exact=dy_exact, is_dup=is_dup,
+        )
+
+    if len(plateaus) >= 2:
+        # SOFLAN song: estimate base_bpm strictly from the opening plateau's notes (or longest plateau)
+        v_open = plateaus[0][2]
+        open_notes = [n for n in parsed_notes if plateaus[0][0] <= n["time_ms"] <= plateaus[0][1]]
+        if len(open_notes) < 10:
+            longest_p = max(plateaus, key=lambda p: p[1] - p[0])
+            base_notes = [n for n in parsed_notes if longest_p[0] <= n["time_ms"] <= longest_p[1]]
+            eff_bpm_dom, _ = _estimate_bpm_and_offset(base_notes or parsed_notes, user_bpm=base_bpm)
+            eff_bpm = round((eff_bpm_dom * (v_open / max(1.0, longest_p[2]))) * 2.0) / 2.0 if base_bpm is None else float(base_bpm)
+            _, eff_offset = _estimate_bpm_and_offset(open_notes or parsed_notes, user_bpm=eff_bpm)
+        else:
+            eff_bpm, eff_offset = _estimate_bpm_and_offset(open_notes, user_bpm=base_bpm)
+
+        # Build piecewise-linear musical timing segments from exact 1-frame speed plateaus!
+        # Because `ps_ms` is now accurate to +-1 frame (+-16ms, << 1/8 beat ~200ms!),
+        # snapping `seg_start_m` directly to the nearest 1/8 beat (0.125 measure) around `ps_ms`
+        # nails BOTH transition measure AND BPM to exact official values with zero drift cascade!
+        soflan_segs: List[Dict[str, Any]] = []
+        plat_seg_idx: List[int] = []
+        cur_m_abs = 0.0
+        cur_t_ms = eff_offset
+        for pi, (ps_ms, pe_ms, pv) in enumerate(plateaus):
+            if pi == 0:
+                bpm_i = float(eff_bpm)
+                seg_start_t = eff_offset
+                seg_start_m = 0.0
+            else:
+                raw_bpm = float(eff_bpm) * (pv / max(1.0, v_open))
+                # Snap to exact integer BPM when within 0.45 BPM (DJMAX BPMs are almost always integers!)
+                if abs(raw_bpm - round(raw_bpm)) <= 0.45:
+                    bpm_i = float(round(raw_bpm))
+                else:
+                    bpm_i = round(raw_bpm * 2.0) / 2.0
+                bpm_i = max(20.0, min(400.0, bpm_i))
+
+                # Refine `bpm_i` via local phase coherence ONLY on long plateaus (>= 2.5s, >= 12 notes)
+                plat_notes = [n for n in parsed_notes if (ps_ms + 120.0) <= n["time_ms"] <= (pe_ms - 80.0)]
+                if len(plat_notes) >= 12:
+                    p_ts = np.array(sorted(set(round(float(n["time_ms"]), 1) for n in plat_notes)), dtype=np.float64)
+                    if len(p_ts) >= 8 and (p_ts[-1] - p_ts[0]) >= 2500.0:
+                        best_b_loc, best_c_loc = bpm_i, -1.0
+                        for db in np.linspace(-1.0, 1.0, 21):
+                            bc = round(bpm_i + db, 1)
+                            if bc < 20.0:
+                                continue
+                            bms = 60000.0 / bc
+                            a1 = p_ts * (2.0 * math.pi / bms)
+                            sc_b = 0.5 * float(abs(np.mean(np.exp(1j * a1)))) + 0.3 * float(abs(np.mean(np.exp(1j * 2.0 * a1)))) + 0.2 * float(abs(np.mean(np.exp(1j * 4.0 * a1))))
+                            if abs(bc - round(bc)) < 1e-6:
+                                sc_b += 0.025
+                            if sc_b > best_c_loc:
+                                best_c_loc = sc_b
+                                best_b_loc = bc
+                        if abs(best_b_loc - bpm_i) <= 0.8:
+                            bpm_i = best_b_loc
+
+                prev_ms_per_m = (60000.0 / soflan_segs[-1]["bpm"]) * 4.0
+                raw_m_abs = cur_m_abs + max(0.0, ps_ms - cur_t_ms) / prev_ms_per_m
+                # `ps_ms` is accurate to +-1 frame (+-16ms -> +-0.01 measure!), so nearest 1/8 beat is exact!
+                seg_start_m = max(cur_m_abs + 0.125, round(raw_m_abs * 8.0) / 8.0)
+                seg_start_t = cur_t_ms + (seg_start_m - cur_m_abs) * prev_ms_per_m
+
+                # Ramp-recovery XMOD integral resolver: ONLY trigger when the notes in a long stable plateau
+                # (>=3s, >=12 notes) are genuinely OFF `seg_start_t`'s 1/16-beat grid (median |err16| > 10ms),
+                # which happens exclusively after a gradual acceleration/deceleration ramp (e.g. CRAVING's 9s ritardando)!
+                # On crisp step-SOFLANs (e.g. Octet rule), median |err16| is ~0.5ms -> completely untouched (100.00%)!
+                if (pe_ms - ps_ms) >= 3000.0 and len(plat_notes) >= 12:
+                    new_beat_ms = 60000.0 / bpm_i
+                    new_16_ms = new_beat_ms * 0.25
+                    new_eighth_ms = new_beat_ms * 0.5
+                    frac_q = (seg_start_m * 4.0) % 1.0
+                    expected_q_t = seg_start_t + ((1.0 - frac_q) % 1.0) * new_beat_ms
+                    p_ts_chk = np.array([float(n["time_ms"]) for n in plat_notes], dtype=np.float64)
+                    e16_chk = ((p_ts_chk - expected_q_t + new_16_ms * 0.5) % new_16_ms) - new_16_ms * 0.5
+                    med_e16_existing = float(np.median(np.abs(e16_chk)))
+                    if med_e16_existing > 10.0:
+                        _, true_off = _estimate_bpm_and_offset(plat_notes, user_bpm=bpm_i)
+                        # Find the last stable pre-ramp plateau index `a_idx` (walk back over short ramp steps < 4s)
+                        a_idx = pi - 1
+                        while a_idx > 0 and (plateaus[a_idx][1] - plateaus[a_idx][0]) < 4500.0:
+                            a_idx -= 1
+                        # Roll back `soflan_segs` & `detected_bpm_changes` to `a_idx` via exact `plat_seg_idx` mapping
+                        # and rebuild the ramp using the EXACT XMOD law: Delta_Measure = Integral(dy_exact) / px_per_meas!
+                        a_seg_i = plat_seg_idx[a_idx] if a_idx < len(plat_seg_idx) else min(a_idx, len(soflan_segs) - 1)
+                        anchor_seg = soflan_segs[a_seg_i]
+                        anchor_bpm = float(anchor_seg["bpm"])
+                        anchor_mpm = (60000.0 / anchor_bpm) * 4.0
+                        ramp_start_approx_ms = max(anchor_seg["start_ms"] + 200.0, plateaus[a_idx][1] - 1200.0)
+                        m_ramp_0 = math.floor((anchor_seg["start_m"] + (ramp_start_approx_ms - anchor_seg["start_ms"]) / anchor_mpm) * 2.0) / 2.0
+                        m_ramp_0 = max(anchor_seg["start_m"] + 0.5, m_ramp_0)
+                        t_ramp_0 = anchor_seg["start_ms"] + (m_ramp_0 - anchor_seg["start_m"]) * anchor_mpm
+
+                        # Integrate actual `dy_exact` from `t_ramp_0` across the full ramp until plateau `pi` settles
+                        t_scan_max = min(pe_ms - 200.0, ps_ms + 8000.0)
+                        f_r0 = max(trim_t0, int(math.floor(t_ramp_0 * fps / 1000.0)) - 15)
+                        f_r1 = min(trim_t1, int(math.ceil(t_scan_max * fps / 1000.0)))
+                        if f_r1 > f_r0 + 30:
+                            dy_r = dy_exact[f_r0 : f_r1 + 1].copy()
+                            # Guard against duplicate-frame 0.0 whose paired double-step frame was NaN
+                            for rk in range(len(dy_r)):
+                                if not np.isnan(dy_r[rk]) and dy_r[rk] < 0.2:
+                                    nxt = dy_r[rk + 1] if (rk + 1 < len(dy_r)) else np.nan
+                                    if np.isnan(nxt) or nxt < 1.35 * min(v_open, pv):
+                                        dy_r[rk] = np.nan
+                            nans_r = np.isnan(dy_r)
+                            if int((~nans_r).sum()) >= 15:
+                                idx_r = np.arange(len(dy_r), dtype=np.float64)
+                                dy_r[nans_r] = np.interp(idx_r[nans_r], idx_r[~nans_r], dy_r[~nans_r])
+                                S_r = np.cumsum(dy_r)
+                                px_per_meas = 4.0 * v_open * fps * (60.0 / float(eff_bpm))
+                                s_at_t0 = float(np.interp(t_ramp_0 * fps / 1000.0 - f_r0, idx_r, S_r))
+                                # Locate where the ramp has ACTUALLY finished settling onto plateau `pi`'s exact
+                                # `true_off` 1/16-beat grid (both leading note & p90 within +-4.0ms over next 1.5s)!
+                                t_probe_end = min(pe_ms - 100.0, ps_ms + 4000.0)
+                                t_chk = ps_ms
+                                while t_chk <= t_scan_max - 1500.0:
+                                    win_ns = [float(n["time_ms"]) for n in plat_notes if t_chk <= n["time_ms"] <= t_chk + 1500.0]
+                                    if len(win_ns) >= 4:
+                                        w_arr = np.array(win_ns, dtype=np.float64)
+                                        w_e16 = np.abs(((w_arr - true_off + new_16_ms * 0.5) % new_16_ms) - new_16_ms * 0.5)
+                                        if float(w_e16[0]) <= 4.0 and float(np.percentile(w_e16, 85)) <= 4.5:
+                                            t_probe_end = min(pe_ms - 100.0, t_chk + 400.0)
+                                            break
+                                    t_chk += 200.0
+                                s_at_end = float(np.interp(t_probe_end * fps / 1000.0 - f_r0, idx_r, S_r))
+                                dm_total = (s_at_end - s_at_t0) / max(1.0, px_per_meas)
+                                n_half_steps = max(2, int(round(dm_total * 2.0)))
+                                # Exact target end timestamp snapped cleanly onto plateau `pi`'s true 1/4-beat grid!
+                                t_end_raw = float(np.interp(s_at_t0 + (n_half_steps * 0.5) * px_per_meas, S_r, idx_r) + f_r0) * (1000.0 / fps)
+                                m_end_exact = m_ramp_0 + n_half_steps * 0.5
+                                k_q_end = int(round((t_end_raw - true_off) / new_beat_ms))
+                                t_end_exact = true_off + k_q_end * new_beat_ms
+                                # Two-endpoint scale normalization of `S_r` between `t_ramp_0` and `t_end_exact`
+                                # cancels any sub-percent scale bias across long ramps to 0.00% at both anchors!
+                                s_at_end_exact = float(np.interp(t_end_exact * fps / 1000.0 - f_r0, idx_r, S_r))
+                                s_span = max(1.0, s_at_end_exact - s_at_t0)
+                                step_ts = [t_ramp_0]
+                                for sk in range(1, n_half_steps):
+                                    s_target = s_at_t0 + s_span * (sk / float(n_half_steps))
+                                    tk_ms = float(np.interp(s_target, S_r, idx_r) + f_r0) * (1000.0 / fps)
+                                    step_ts.append(tk_ms)
+                                step_ts.append(t_end_exact)
+
+                                # Trim previous coarse ramp segments after `a_seg_i`
+                                soflan_segs = soflan_segs[: a_seg_i + 1]
+                                detected_bpm_changes = [bc for bc in detected_bpm_changes if bc["measure"] <= anchor_seg["start_m"] + 1e-6]
+
+                                # Emit piecewise 0.5-measure ramp steps with strict running-clock continuity
+                                # so reconstructing timestamps from `detected_bpm_changes` alone hits `t_end_exact` at 0.00ms.
+                                seg_t_acc = t_ramp_0
+                                for sk in range(n_half_steps):
+                                    m_k = m_ramp_0 + sk * 0.5
+                                    dt_k = step_ts[sk + 1] - seg_t_acc
+                                    if dt_k <= 60.0:
+                                        seg_t_acc += (0.5 * 240000.0) / float(soflan_segs[-1]["bpm"])
+                                        continue
+                                    prec = 2 if (sk == n_half_steps - 1) else 1
+                                    bpm_k = float(round((0.5 * 240000.0) / dt_k, prec))
+                                    bpm_k = max(20.0, min(400.0, bpm_k))
+                                    thresh = 0.3 if (sk == n_half_steps - 1) else 1.2
+                                    if abs(bpm_k - soflan_segs[-1]["bpm"]) >= thresh:
+                                        soflan_segs.append({"start_ms": seg_t_acc, "start_m": m_k, "bpm": bpm_k})
+                                        detected_bpm_changes.append({"measure": round(float(m_k), 4), "bpm": bpm_k})
+                                    seg_t_acc += (0.5 * 240000.0) / float(soflan_segs[-1]["bpm"])
+
+                                seg_start_m = m_end_exact
+                                seg_start_t = seg_t_acc
+
+                if abs(bpm_i - soflan_segs[-1]["bpm"]) >= 1.0:
+                    detected_bpm_changes.append({"measure": round(float(seg_start_m), 4), "bpm": float(bpm_i)})
+            soflan_segs.append({"start_ms": seg_start_t, "start_m": seg_start_m, "bpm": bpm_i})
+            plat_seg_idx.append(len(soflan_segs) - 1)
+            cur_t_ms = seg_start_t
+            cur_m_abs = seg_start_m
+
+        def time_to_m_abs(t_ms: float) -> Tuple[float, float]:
+            seg = soflan_segs[0]
+            for s_c in soflan_segs:
+                if t_ms >= s_c["start_ms"] - 1e-3:
+                    seg = s_c
+                else:
+                    break
+            mpm = (60000.0 / seg["bpm"]) * 4.0
+            return max(0.0, seg["start_m"] + (t_ms - seg["start_ms"]) / mpm), mpm
+
+        def m_abs_to_time(m_abs_val: float) -> float:
+            seg = soflan_segs[0]
+            for s_c in soflan_segs:
+                if m_abs_val >= s_c["start_m"] - 1e-6:
+                    seg = s_c
+                else:
+                    break
+            mpm = (60000.0 / seg["bpm"]) * 4.0
+            return seg["start_ms"] + (m_abs_val - seg["start_m"]) * mpm
+
+        local_drift = np.zeros(len(parsed_notes), dtype=np.float64)
+        vid_max_div = min(32, max_subdivision) if fps < 55.0 else max_subdivision
+        allowed_divs = [d for d in [4, 8, 12, 16, 24, 32, 48, 64] if d <= vid_max_div]
+        q_measure_px = 180.0
+    else:
+        eff_bpm, eff_offset = _estimate_bpm_and_offset(parsed_notes, user_bpm=base_bpm)
+        ms_per_measure = (60000.0 / max(1.0, eff_bpm)) * 4.0
+        beat4_ms = ms_per_measure / 4.0
+
+        # Compensate slow Windows capture-clock drift or cross-gap segment phase offsets using circular
+        # quarter-beat mode tracking (1/4 beats are never aliased by 1/8, 1/12, 1/16, 1/24, 1/32, 1/48, 1/64!)
+        note_ts_arr = np.array([float(n["time_ms"]) for n in parsed_notes], dtype=np.float64)
+        local_drift = np.zeros(len(note_ts_arr), dtype=np.float64)
+        if len(note_ts_arr) >= 16:
+            e4_arr = ((note_ts_arr - eff_offset + beat4_ms * 0.5) % beat4_ms) - beat4_ms * 0.5
+            # Allow tracking recording frame-drop / stutter phase shifts up to ~22% of a beat
+            # (strictly < 1/16 beat = 25%, so it can never alias offbeat 1/8 or 1/16 notes!)
+            drift_cap = min(58.0, beat4_ms * 0.22)
+            for idx_d in range(len(note_ts_arr)):
+                t_c = note_ts_arr[idx_d]
+                lo = int(np.searchsorted(note_ts_arr, t_c - 3500.0, side="left"))
+                hi = int(np.searchsorted(note_ts_arr, t_c + 3500.0, side="right"))
+                win_e4 = e4_arr[lo:hi]
+                cand = win_e4[np.abs(win_e4) <= drift_cap]
+                if len(cand) >= 4:
+                    best_c = 0
+                    best_d = 0.0
+                    for v0 in cand:
+                        inl = cand[np.abs(cand - v0) <= 6.0]
+                        if len(inl) > best_c:
+                            best_c = len(inl)
+                            best_d = float(np.median(inl))
+                    if best_c >= 3:
+                        local_drift[idx_d] = best_d
+
+        def time_to_m_abs(t_ms: float) -> Tuple[float, float]:
+            return max(0.0, (t_ms - eff_offset) / ms_per_measure), ms_per_measure
+
+        def m_abs_to_time(m_abs_val: float) -> float:
+            return eff_offset + m_abs_val * ms_per_measure
+
+        vid_max_div = max_subdivision if (use_scroll_tape or fps >= 55.0) else min(32, max_subdivision)
+        allowed_divs = [d for d in [4, 8, 12, 16, 24, 32, 48, 64] if d <= vid_max_div]
+        q_measure_px = 240.0 if use_scroll_tape else 150.0
+
+    subdiv_counts: Dict[str, int] = {}
+    role_counts = {"main": 0, "side": 0, "trigger": 0, "long": 0}
+    for idx, n in enumerate(parsed_notes):
+        n["id"] = idx
+        t_corr = n["time_ms"] - float(local_drift[idx])
+        m_abs, local_mpm = time_to_m_abs(t_corr)
+        m_idx = int(math.floor(m_abs + 1e-7))
+        raw_p = max(0.0, m_abs - m_idx)
+        carry, q_pos, subdiv = quantize_measure_pos(raw_p, measure_px=q_measure_px, allowed_divs=allowed_divs)
+        m_idx = max(0, m_idx + carry)
+
+        dur_ms = max(0.0, n["end_time_ms"] - n["time_ms"])
+        if n["kind"] == "long":
+            end_m_abs, _ = time_to_m_abs(t_corr + dur_ms)
+            dur_m = round(max(0.01, end_m_abs - (m_idx + q_pos)), 6)
+        else:
+            dur_m = 0.0
+
+        n["measure"] = int(m_idx)
+        n["raw_pos"] = round(float(raw_p), 5)
+        n["subdivision"] = int(subdiv)
+        n["duration"] = dur_m
+        if quantize_to_bpm:
+            q_time_ms = m_abs_to_time(m_idx + q_pos)
+            # Soft-snap within +-22ms of drift-corrected beat; if a large recording hitch shifted
+            # video time (>12ms), preserve actual video sync for claps while keeping exact beat pos!
+            if abs(q_time_ms - t_corr) <= 22.0:
+                n["pos"] = float(q_pos)
+                d_cur = float(local_drift[idx])
+                snapped_t = (q_time_ms + d_cur) if abs(d_cur) >= 12.0 else q_time_ms
+                n["time_ms"] = round(snapped_t, 2)
+                n["end_time_ms"] = round(n["time_ms"] + dur_ms, 2)
+            else:
+                n["pos"] = round(float(raw_p), 6)
+        else:
+            n["pos"] = round(float(raw_p), 6)
+
+        sk = str(subdiv)
+        subdiv_counts[sk] = subdiv_counts.get(sk, 0) + 1
+        role_counts[n["role"]] = role_counts.get(n["role"], 0) + 1
+        if n["kind"] == "long":
+            role_counts["long"] += 1
+
+    total_measures = max(
+        (
+            max(
+                int(n["measure"]) + 1,
+                int(math.ceil(float(n["measure"]) + float(n["pos"]) + float(n.get("duration", 0.0)) - 1e-4)),
+            )
+            for n in parsed_notes
+        ),
+        default=1,
+    )
+
+    return {
+        "mode": mode,
+        "base_bpm": float(eff_bpm),
+        "offset_ms": float(eff_offset),
+        "bpm_changes": detected_bpm_changes,
+        "direction": "top_to_bottom",
+        "layout_style": "video_kymograph",
+        "total_measures": int(total_measures),
+        "columns": [],
+        "notes": parsed_notes,
+        "stats": {
+            "total_notes": len(parsed_notes),
+            "subdivisions": subdiv_counts,
+            "roles": role_counts,
+        },
+        "meta": {
+            "source": "video_kymograph",
+            "video_width": w_vid,
+            "video_height": h_vid,
+            "video_fps": fps,
+            "duration_sec": info["duration_sec"],
+            "gameplay_start_sec": round(trim_t0 / fps, 2),
+            "gameplay_end_sec": round(trim_t1 / fps, 2),
+            "auto_trim_start_sec": round(auto_t0 / fps, 2),
+            "auto_trim_end_sec": round(auto_t1 / fps, 2),
+            "roi": {"x0": x0, "y0": y0, "x1": x1, "y_judge": y_judge_px},
+            "scroll_px_per_sec": round((v_tape if use_scroll_tape else v_global) * fps * (ch / float(ch_ds)), 1),
+            "scroll_tape_locked": bool(use_scroll_tape),
+            "duplicate_frames_skipped": int(is_dup.sum()),
+        },
+    }
+
+
+def render_extracted_plane_chart_png(
+    parsed: Dict[str, Any],
+    out_png: Path,
+    measures_per_col: int = 4,
+    color_mode: str = "djmax",
+) -> List[Dict[str, Any]]:
+    """
+    Render any parsed chart (from video extraction or editing) into a crisp multi-column
+    flat plane-chart PNG (bottom-to-top, 4 measures per column) and return exact `columns`
+    overlay metadata (`box`, `measure_lines`, `bars`) for live playhead tracking & click-to-seek!
+    """
+    mode = str(parsed.get("mode", "4B")).upper()
+    main_count = {"4B": 4, "5B": 5, "6B": 6, "8B": 6}.get(mode, 4)
+    notes = parsed.get("notes") or []
+    bpm_changes = parsed.get("bpm_changes") or []
+    base_bpm = float(parsed.get("base_bpm") or 160.0)
+    total_measures = max(1, int(parsed.get("total_measures") or 1))
+    mpc = max(1, int(measures_per_col))
+    n_cols = int(math.ceil(total_measures / float(mpc)))
+
+    meas_px = 240
+    lane_w = 30 if main_count <= 4 else (26 if main_count == 5 else 22)
+    col_w = lane_w * main_count
+    gutter_left = 46
+    gutter_right = 30
+    col_stride = col_w + gutter_left + gutter_right
+    pad_top = 42
+    pad_bot = 36
+    pad_x = 24
+
+    img_w = pad_x * 2 + n_cols * col_stride
+    img_h = pad_top + mpc * meas_px + pad_bot
+    canvas = np.full((img_h, img_w, 3), (18, 19, 22), dtype=np.uint8)
+
+    # BGR palette matching crisp dark workstation / DJMAX plane chart style
+    subdiv_bgr = {
+        4: (66, 72, 224),
+        8: (228, 134, 62),
+        12: (224, 108, 160),
+        16: (60, 196, 232),
+        24: (165, 102, 228),
+        32: (58, 146, 240),
+        48: (184, 201, 54),
+        64: (68, 224, 146),
+    }
+
+    def _note_bgr(n: Dict[str, Any]) -> Tuple[int, int, int]:
+        role = n.get("role", "main")
+        if role == "side":
+            return (161, 161, 70)
+        if role == "trigger":
+            return (68, 73, 210)
+        if color_mode == "subdivision":
+            return subdiv_bgr.get(int(n.get("subdivision", 16)), (190, 195, 205))
+        ln = str(n.get("lane", "1"))
+        if mode == "4B":
+            return (199, 146, 37) if ln in ("2", "3") else (75, 178, 219)
+        if mode == "5B":
+            if ln == "3":
+                return (100, 205, 235)
+            return (199, 146, 37) if ln in ("2", "4") else (75, 178, 219)
+        return (199, 146, 37) if ln in ("2", "5") else (75, 178, 219)
+
+    col_overlays: List[Dict[str, Any]] = []
+    col_geoms: List[Tuple[int, int, int, int, int, int]] = []  # (x0, y_top, x1, y_bot, start_m, n_bars)
+
+    y_bot = img_h - pad_bot
+    for ci in range(n_cols):
+        start_m = ci * mpc
+        n_bars = min(mpc, total_measures - start_m)
+        x0 = pad_x + ci * col_stride + gutter_left
+        x1 = x0 + col_w
+        y_top = y_bot - n_bars * meas_px
+        col_geoms.append((x0, y_top, x1, y_bot, start_m, n_bars))
+
+        # Pure-black track interior
+        cv2.rectangle(canvas, (x0, y_top), (x1, y_bot), (0, 0, 0), -1)
+
+        # Horizontal 1/16, 1/4, and measure boundary lines
+        m_lines: List[float] = []
+        bars_meta: List[Dict[str, float]] = []
+        for bi in range(n_bars):
+            yb = y_bot - bi * meas_px
+            yt = yb - meas_px
+            bars_meta.append({
+                "yt": float(yt),
+                "yb": float(yb),
+                "start_u": float(start_m + bi),
+                "len_u": 1.0,
+            })
+            for sub in range(1, 16):
+                sy = int(round(yb - (sub / 16.0) * meas_px))
+                col_line = (62, 66, 74) if (sub % 4 == 0) else (28, 30, 35)
+                cv2.line(canvas, (x0, sy), (x1, sy), col_line, 1)
+
+        for bi in range(n_bars + 1):
+            my = y_bot - bi * meas_px
+            m_lines.append(float(my))
+            cv2.line(canvas, (x0 - 20, my), (x1, my), (145, 150, 162), 1)
+            if bi < n_bars:
+                m_num = start_m + bi + 1
+                cv2.putText(
+                    canvas, f"{m_num:03d}", (x0 - 38, my - 5),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.40, (195, 200, 210), 1, cv2.LINE_AA
+                )
+
+        m_lines.sort()
+        # Vertical lane dividers
+        for li in range(main_count + 1):
+            lx = x0 + li * lane_w
+            c_div = (105, 110, 120) if li in (0, main_count) else (40, 44, 50)
+            cv2.line(canvas, (lx, y_top), (lx, y_bot), c_div, 1)
+
+        col_overlays.append({
+            "col_index": ci,
+            "box": [int(x0), int(y_top), int(x1), int(y_bot)],
+            "lane_bounds": [float(x0 + li * lane_w) for li in range(main_count + 1)],
+            "lanes": [{"name": str(li + 1), "role": "main"} for li in range(main_count)],
+            "measure_lines": m_lines,
+            "bars": bars_meta,
+            "start_measure": int(start_m),
+            "measure_count": int(n_bars),
+        })
+
+    # Helper to draw a note segment across one or more columns (handles multi-column LNs!)
+    def _draw_note_span(m_start: float, m_end: float, role: str, lane_str: str, bgr: Tuple[int, int, int], is_long: bool):
+        c_start = max(0, min(n_cols - 1, int(math.floor(m_start / mpc))))
+        c_end = max(c_start, min(n_cols - 1, int(math.floor(max(m_start, m_end - 1e-6) / mpc))))
+        for ci in range(c_start, c_end + 1):
+            x0, y_top, x1, y_bot_c, sm, nb = col_geoms[ci]
+            s_clamped = max(float(sm), m_start)
+            e_clamped = min(float(sm + nb), m_end)
+            yb_n = int(round(y_bot_c - (s_clamped - sm) * meas_px))
+            yt_n = int(round(y_bot_c - (e_clamped - sm) * meas_px))
+            if role in ("side", "trigger"):
+                mid_x = x0 + col_w // 2
+                nx0, nx1 = (x0 + 1, mid_x - 1) if lane_str in ("SL", "TL") else (mid_x + 1, x1 - 1)
+            else:
+                li = int(lane_str) - 1
+                if li < 0 or li >= main_count:
+                    continue
+                nx0 = x0 + li * lane_w + 1
+                nx1 = x0 + (li + 1) * lane_w - 1
+
+            if is_long:
+                body_c = tuple(int(c * 0.58) for c in bgr)
+                top_y = max(y_top, min(yb_n - 4, yt_n))
+                bot_y = min(y_bot_c, yb_n)
+                if bot_y > top_y:
+                    cv2.rectangle(canvas, (nx0, top_y), (nx1, bot_y), body_c, -1)
+                    if ci == c_start:
+                        cv2.rectangle(canvas, (nx0, max(top_y, bot_y - 5)), (nx1, bot_y), bgr, -1)
+            else:
+                if ci == c_start:
+                    cv2.rectangle(canvas, (nx0, max(y_top, yb_n - 5)), (nx1, min(y_bot_c, yb_n)), bgr, -1)
+
+    # Layer 1: Side tracks underneath
+    for n in notes:
+        if n.get("role") == "side":
+            ms = float(n["measure"]) + float(n["pos"])
+            dur = float(n.get("duration") or 0.0)
+            _draw_note_span(ms, ms + dur, "side", str(n["lane"]), _note_bgr(n), n.get("kind") == "long")
+    # Layer 2: 8B Triggers
+    for n in notes:
+        if n.get("role") == "trigger":
+            ms = float(n["measure"]) + float(n["pos"])
+            dur = float(n.get("duration") or 0.0)
+            _draw_note_span(ms, ms + dur, "trigger", str(n["lane"]), _note_bgr(n), n.get("kind") == "long")
+    # Layer 3: Main notes on top
+    for n in notes:
+        if n.get("role", "main") == "main":
+            ms = float(n["measure"]) + float(n["pos"])
+            dur = float(n.get("duration") or 0.0)
+            _draw_note_span(ms, ms + dur, "main", str(n["lane"]), _note_bgr(n), n.get("kind") == "long")
+
+    # Green BPM & SOFLAN markers
+    bpm_marks = [{"measure": 0.0, "bpm": base_bpm}] + list(bpm_changes)
+    for bm in bpm_marks:
+        m_val = float(bm.get("measure", 0.0))
+        b_val = float(bm.get("bpm", base_bpm))
+        ci = max(0, min(n_cols - 1, int(math.floor(m_val / mpc))))
+        x0, _yt, x1, y_bot_c, sm, _nb = col_geoms[ci]
+        by = int(round(y_bot_c - (m_val - sm) * meas_px))
+        cv2.line(canvas, (x0 - 4, by), (x1 + 4, by), (0, 230, 0), 1)
+        b_txt = f"{int(round(b_val))}" if abs(b_val - round(b_val)) < 1e-3 else f"{b_val:.1f}"
+        cv2.putText(canvas, b_txt, (x1 + 5, by - 2), cv2.FONT_HERSHEY_SIMPLEX, 0.35, (0, 235, 0), 1, cv2.LINE_AA)
+
+    # Header tag
+    cv2.putText(
+        canvas,
+        f"{mode} PLANE CHART  |  {base_bpm:.1f} BPM  |  {len(notes)} NOTES  |  {total_measures} MEASURES",
+        (pad_x, 24),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.50,
+        (185, 192, 204),
+        1,
+        cv2.LINE_AA,
+    )
+
+    ok_enc, enc_buf = cv2.imencode(".png", canvas)
+    if not ok_enc:
+        raise RuntimeError("평면 채보 PNG 인코딩 실패")
+    enc_buf.tofile(str(out_png))
+    return col_overlays
