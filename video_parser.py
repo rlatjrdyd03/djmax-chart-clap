@@ -1837,9 +1837,9 @@ def extract_chart_from_video(
                 seg_start_t = cur_t_ms + (seg_start_m - cur_m_abs) * prev_ms_per_m
 
                 # Ramp-recovery XMOD integral resolver: ONLY trigger when the notes in a long stable plateau
-                # (>=3s, >=12 notes) are genuinely OFF `seg_start_t`'s 1/16-beat grid (median |err16| > 10ms),
-                # which happens exclusively after a gradual acceleration/deceleration ramp (e.g. CRAVING's 9s ritardando)!
-                # On crisp step-SOFLANs (e.g. Octet rule), median |err16| is ~0.5ms -> completely untouched (100.00%)!
+                # (>=3s, >=12 notes) are genuinely OFF `seg_start_t`'s 1/16-beat grid (median |err16| > 4.2ms),
+                # which happens after a gradual acceleration/deceleration ramp (e.g. CRAVING, Krush, Marry me)!
+                # On crisp step-SOFLANs (e.g. Octet rule), median |err16| is ~0.5..2ms -> completely untouched!
                 if (pe_ms - ps_ms) >= 3000.0 and len(plat_notes) >= 12:
                     new_beat_ms = 60000.0 / bpm_i
                     new_16_ms = new_beat_ms * 0.25
@@ -1849,7 +1849,7 @@ def extract_chart_from_video(
                     p_ts_chk = np.array([float(n["time_ms"]) for n in plat_notes], dtype=np.float64)
                     e16_chk = ((p_ts_chk - expected_q_t + new_16_ms * 0.5) % new_16_ms) - new_16_ms * 0.5
                     med_e16_existing = float(np.median(np.abs(e16_chk)))
-                    if med_e16_existing > 10.0:
+                    if med_e16_existing > 4.2:
                         _, true_off = _estimate_bpm_and_offset(plat_notes, user_bpm=bpm_i)
                         # Find the last stable pre-ramp plateau index `a_idx` (walk back over short ramp steps < 4s)
                         a_idx = pi - 1
@@ -1906,19 +1906,31 @@ def extract_chart_from_video(
                                     t_chk += 200.0
                                 s_at_end = float(np.interp(t_probe_end * fps / 1000.0 - f_r0, idx_r, S_r))
                                 dm_total = (s_at_end - s_at_t0) / max(1.0, px_per_meas)
-                                n_half_steps = max(2, int(round(dm_total * 2.0)))
-                                # Exact target end timestamp snapped cleanly onto plateau `pi`'s true 1/4-beat grid!
-                                t_end_raw = float(np.interp(s_at_t0 + (n_half_steps * 0.5) * px_per_meas, S_r, idx_r) + f_r0) * (1000.0 / fps)
-                                m_end_exact = m_ramp_0 + n_half_steps * 0.5
+                                # Use 1/4-measure (1-beat) total span quantization so short odd-beat ramps
+                                # (e.g. 3-beat decel 185->175) never force 4 beats into 3 beats and overshoot BPM!
+                                n_q_steps = max(2, int(round(dm_total * 4.0)))
+                                dm_exact_m = n_q_steps * 0.25
+                                t_end_raw = float(np.interp(s_at_t0 + dm_exact_m * px_per_meas, S_r, idx_r) + f_r0) * (1000.0 / fps)
+                                m_end_exact = m_ramp_0 + dm_exact_m
                                 k_q_end = int(round((t_end_raw - true_off) / new_beat_ms))
                                 t_end_exact = true_off + k_q_end * new_beat_ms
-                                # Two-endpoint scale normalization of `S_r` between `t_ramp_0` and `t_end_exact`
-                                # cancels any sub-percent scale bias across long ramps to 0.00% at both anchors!
+                                # Re-align `dm_exact_m` if `t_end_exact` snapped by ~1 beat relative to XMOD integral
                                 s_at_end_exact = float(np.interp(t_end_exact * fps / 1000.0 - f_r0, idx_r, S_r))
+                                n_q_aligned = max(2, int(round(((s_at_end_exact - s_at_t0) / max(1.0, px_per_meas)) * 4.0)))
+                                if abs(n_q_aligned - n_q_steps) == 1:
+                                    n_q_steps = n_q_aligned
+                                    dm_exact_m = n_q_steps * 0.25
+                                    m_end_exact = m_ramp_0 + dm_exact_m
+                                # Build 0.5-measure chunk widths (with one trailing 0.25-measure chunk if odd)
+                                chunk_ms: List[float] = [0.5] * (n_q_steps // 2)
+                                if n_q_steps % 2 == 1:
+                                    chunk_ms.append(0.25)
                                 s_span = max(1.0, s_at_end_exact - s_at_t0)
                                 step_ts = [t_ramp_0]
-                                for sk in range(1, n_half_steps):
-                                    s_target = s_at_t0 + s_span * (sk / float(n_half_steps))
+                                m_acc_f = 0.0
+                                for cm in chunk_ms[:-1]:
+                                    m_acc_f += cm
+                                    s_target = s_at_t0 + s_span * (m_acc_f / dm_exact_m)
                                     tk_ms = float(np.interp(s_target, S_r, idx_r) + f_r0) * (1000.0 / fps)
                                     step_ts.append(tk_ms)
                                 step_ts.append(t_end_exact)
@@ -1927,23 +1939,25 @@ def extract_chart_from_video(
                                 soflan_segs = soflan_segs[: a_seg_i + 1]
                                 detected_bpm_changes = [bc for bc in detected_bpm_changes if bc["measure"] <= anchor_seg["start_m"] + 1e-6]
 
-                                # Emit piecewise 0.5-measure ramp steps with strict running-clock continuity
+                                # Emit piecewise ramp steps with strict running-clock continuity
                                 # so reconstructing timestamps from `detected_bpm_changes` alone hits `t_end_exact` at 0.00ms.
                                 seg_t_acc = t_ramp_0
-                                for sk in range(n_half_steps):
-                                    m_k = m_ramp_0 + sk * 0.5
+                                m_k = m_ramp_0
+                                for sk, cm in enumerate(chunk_ms):
                                     dt_k = step_ts[sk + 1] - seg_t_acc
                                     if dt_k <= 60.0:
-                                        seg_t_acc += (0.5 * 240000.0) / float(soflan_segs[-1]["bpm"])
+                                        seg_t_acc += (cm * 240000.0) / float(soflan_segs[-1]["bpm"])
+                                        m_k += cm
                                         continue
-                                    prec = 2 if (sk == n_half_steps - 1) else 1
-                                    bpm_k = float(round((0.5 * 240000.0) / dt_k, prec))
+                                    prec = 2 if (sk == len(chunk_ms) - 1) else 1
+                                    bpm_k = float(round((cm * 240000.0) / dt_k, prec))
                                     bpm_k = max(20.0, min(400.0, bpm_k))
-                                    thresh = 0.3 if (sk == n_half_steps - 1) else 1.2
+                                    thresh = 0.3 if (sk == len(chunk_ms) - 1) else 1.2
                                     if abs(bpm_k - soflan_segs[-1]["bpm"]) >= thresh:
                                         soflan_segs.append({"start_ms": seg_t_acc, "start_m": m_k, "bpm": bpm_k})
                                         detected_bpm_changes.append({"measure": round(float(m_k), 4), "bpm": bpm_k})
-                                    seg_t_acc += (0.5 * 240000.0) / float(soflan_segs[-1]["bpm"])
+                                    seg_t_acc += (cm * 240000.0) / float(soflan_segs[-1]["bpm"])
+                                    m_k += cm
 
                                 seg_start_m = m_end_exact
                                 seg_start_t = seg_t_acc
