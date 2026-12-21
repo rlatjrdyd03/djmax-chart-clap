@@ -406,6 +406,23 @@ def _estimate_bpm_and_offset(
                 else:
                     bpm = round(best_bpm, 1)
 
+                # High-BPM (>240 BPM, up to 330 BPM) un-halving:
+                # Stage 1..3 searches 80..240 BPM so normal 120..160 BPM songs never wrongly double.
+                # However, genuine 250..320 BPM boss songs (e.g. Rhapsody for The VEndetta 280/290 BPM)
+                # get halved to 125..160 BPM, turning regular 1/16 streams into massive 1/32 bursts.
+                # Double only when true 1/32 IOIs (>=10% of all IOIs AND >=25% of 1/16 IOIs) dominate!
+                if 120.0 <= bpm <= 165.0 and len(uniq) >= 30:
+                    iois_hi = iois[(iois >= 35.0) & (iois <= 800.0)]
+                    if len(iois_hi) >= 20:
+                        st16 = 60000.0 / bpm / 4.0
+                        st32 = st16 * 0.5
+                        f32 = float(np.mean(np.abs(iois_hi - st32) <= min(8.0, st32 * 0.16)))
+                        f16 = float(np.mean(np.abs(iois_hi - st16) <= min(10.0, st16 * 0.15)))
+                        if f32 >= 0.10 and (f32 / max(0.01, f16)) >= 0.25:
+                            bpm = round(bpm * 2.0, 2)
+                            if abs(bpm - round(bpm)) <= 0.45:
+                                bpm = float(round(bpm))
+
     # Find the exact beat phase in [0, beat_ms) maximizing salience-weighted 1/4 downbeats
     beat_ms = 60000.0 / max(1.0, bpm)
     arr = np.array(uniq, dtype=np.float64)
@@ -1078,11 +1095,20 @@ def extract_chart_from_video(
     if seg_slopes:
         v_tape = float(np.average([s for _, _, s in seg_slopes], weights=[e - s0 for s0, e, _ in seg_slopes]))
         max_seg_dev = max(abs(s - v_tape) / max(1.0, v_tape) for _, _, s in seg_slopes)
-        # Check windowed-median local velocities sampled across gameplay (immune to raw pair outliers, catches true SOFLAN)
-        sample_ts = np.linspace(trim_t0 + 30, max(trim_t0 + 31, trim_t1 - 30), 18)
+        # Check windowed-median local velocities sampled densely across gameplay (catches short 6..10s
+        # mid-song SOFLANs like Axium Crisis as well as subtle +-2% full-section shifts like Stolen Memory!)
+        sample_ts = np.linspace(trim_t0 + 30, max(trim_t0 + 31, trim_t1 - 30), 36)
+        loc_vs_tight: List[float] = []
+        win_tight = max(30.0, fps * 1.2)
+        for st in sample_ts:
+            lo_t = int(np.searchsorted(v_times, float(st) - win_tight, side="left"))
+            hi_t = int(np.searchsorted(v_times, float(st) + win_tight, side="right"))
+            if hi_t - lo_t >= 6:
+                loc_vs_tight.append(float(np.median(v_vals[lo_t:hi_t])))
         loc_vs = [local_velocity_at(float(st)) for st in sample_ts]
         soflan_spread = (float(np.percentile(loc_vs, 90)) - float(np.percentile(loc_vs, 10))) / max(1.0, v_tape)
-        if max_seg_dev < 0.020 and soflan_spread < 0.022:
+        max_loc_excursion = ((max(loc_vs_tight) - min(loc_vs_tight)) / max(1.0, v_tape)) if len(loc_vs_tight) >= 4 else 0.0
+        if max_seg_dev < 0.020 and soflan_spread < 0.022 and max_loc_excursion < 0.055:
             use_scroll_tape = True
             phi = np.zeros(T, dtype=np.float64)
             t_cur = trim_t0
@@ -1518,9 +1544,11 @@ def extract_chart_from_video(
                     changed = True
                     break
 
-    # Constant-BPM sanity gate: if a single constant BPM fits ALL 6 time slices of the song cleanly
-    # (global med <= 3.5ms, p85 <= 7.5ms, max slice med <= 5.5ms), then any brief detected speed blip
-    # (e.g. a sparse break, COMBO tick, or 4-lane LN wall) is noise — stay on exact constant BPM!
+    # Constant-BPM sanity gate: if a single constant BPM fits EVERY detected plateau AND all 6 time slices
+    # cleanly (global med <= 3.5ms, p85 <= 7.5ms, every plateau with >=8 notes fits within 5.5ms),
+    # then any brief speed blip (e.g. COMBO tick or 4-lane LN wall) is noise — stay on exact constant BPM!
+    # Checking per-plateau ensures genuine opening/ending/short SOFLANs (Misty Er'A, STOP, Axium Crisis)
+    # are NEVER erased by fast main sections in the same time slice!
     if len(plateaus) >= 2 and len(parsed_notes) >= 30:
         cand_bpm, cand_off = _estimate_bpm_and_offset(parsed_notes, user_bpm=base_bpm)
         all_ts = np.array([float(n["time_ms"]) for n in parsed_notes], dtype=np.float64)
@@ -1535,33 +1563,32 @@ def extract_chart_from_video(
             t_lo_g, t_hi_g = float(all_ts[0]), float(all_ts[-1])
             edges = np.linspace(t_lo_g, t_hi_g, 7)
             slice_ok = True
-            for si in range(6):
-                sm = (all_ts >= edges[si]) & (all_ts <= edges[si + 1])
-                if int(sm.sum()) >= 8 and float(np.median(e_min[sm])) > 5.5:
+            for ps_g, pe_g, _pv_g in plateaus:
+                pm = (all_ts >= ps_g + 120.0) & (all_ts <= pe_g - 80.0)
+                if int(pm.sum()) >= 8 and float(np.median(e_min[pm])) > 5.5:
                     slice_ok = False
                     break
+            if slice_ok:
+                for si in range(6):
+                    sm = (all_ts >= edges[si]) & (all_ts <= edges[si + 1])
+                    if int(sm.sum()) >= 8 and float(np.median(e_min[sm])) > 5.5:
+                        slice_ok = False
+                        break
             if slice_ok:
                 plateaus = []
 
     if len(plateaus) >= 2:
-        # SOFLAN song: estimate base_bpm robustly — never trust a tiny sparse intro (<35 notes or <12s)
-        # that could hit _estimate_bpm_and_offset's 160.0 fallback!
-        # First pool all plateaus within +-3.5% of opening speed v_open; if still sparse, scale from the
-        # richest plateau (most notes) by v_open / v_dom (un-doubling >245 BPM octave aliases).
+        # SOFLAN song: estimate base_bpm from a SINGLE contiguous plateau — NEVER pool disjoint plateaus
+        # separated by a mid-song SOFLAN, because the intervening speed change shifts global beat phase
+        # and would bend an exact integer BPM (e.g. Axium Crisis 170.0 -> 170.1 across its 85..95s slowdown)!
         v_open = plateaus[0][2]
         open_notes = [n for n in parsed_notes if plateaus[0][0] <= n["time_ms"] <= plateaus[0][1]]
-        same_v_notes: List[Dict[str, Any]] = []
-        for ps_v, pe_v, pv_v in plateaus:
-            if abs(pv_v - v_open) / max(1.0, v_open) <= 0.035:
-                same_v_notes.extend(n for n in parsed_notes if ps_v <= n["time_ms"] <= pe_v)
 
         if base_bpm is not None:
             eff_bpm = float(base_bpm)
-            _, eff_offset = _estimate_bpm_and_offset(same_v_notes or open_notes or parsed_notes, user_bpm=eff_bpm)
-        elif len(same_v_notes) >= 35 and (same_v_notes[-1]["time_ms"] - same_v_notes[0]["time_ms"]) >= 8000.0:
-            eff_bpm, eff_offset = _estimate_bpm_and_offset(same_v_notes, user_bpm=None)
-            if len(open_notes) >= 12:
-                _, eff_offset = _estimate_bpm_and_offset(open_notes, user_bpm=eff_bpm)
+            _, eff_offset = _estimate_bpm_and_offset(open_notes or parsed_notes, user_bpm=eff_bpm)
+        elif len(open_notes) >= 35 and (open_notes[-1]["time_ms"] - open_notes[0]["time_ms"]) >= 8000.0:
+            eff_bpm, eff_offset = _estimate_bpm_and_offset(open_notes, user_bpm=None)
         else:
             richest_p = max(
                 plateaus,
@@ -1570,7 +1597,7 @@ def extract_chart_from_video(
             base_notes = [n for n in parsed_notes if richest_p[0] <= n["time_ms"] <= richest_p[1]]
             eff_bpm_dom, _ = _estimate_bpm_and_offset(base_notes or parsed_notes, user_bpm=None)
             raw_open_bpm = eff_bpm_dom * (v_open / max(1.0, richest_p[2]))
-            while raw_open_bpm > 245.0:
+            while raw_open_bpm > 330.0:
                 raw_open_bpm *= 0.5
             eff_bpm = float(round(raw_open_bpm)) if abs(raw_open_bpm - round(raw_open_bpm)) <= 0.45 else (round(raw_open_bpm * 2.0) / 2.0)
             _, eff_offset = _estimate_bpm_and_offset(open_notes if len(open_notes) >= 8 else (base_notes or parsed_notes), user_bpm=eff_bpm)
