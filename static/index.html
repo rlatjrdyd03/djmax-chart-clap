@@ -212,7 +212,7 @@
         </div>
 
         <div class="view-controls">
-          <label class="inline-ctrl">
+          <label class="inline-ctrl" title="분석 채보 기어, 평면 채보, MP4/PNG 출력 색상을 한 번에 전환합니다">
             <span>색상</span>
             <select id="selColorMode" class="compact-select">
               <option value="subdivision" selected>박자 단위 (4~64비트)</option>
@@ -308,13 +308,6 @@
           <div class="pane-header">
             <span id="lblImageInfo">원본 평면 채보 (클릭: 해당 위치로 이동 · 드래그: 패닝 · 휠: 확대)</span>
             <div class="pane-header-right">
-              <label class="inline-ctrl" title="평면 채보 이미지와 [평면 PNG] 저장 색상을 전환합니다">
-                <span>평면 색상</span>
-                <select id="selPlaneColorMode" class="compact-select">
-                  <option value="djmax" selected>디맥 원본 색상</option>
-                  <option value="subdivision">박자 단위 (4~64비트)</option>
-                </select>
-              </label>
               <label class="inline-chk"><input type="checkbox" id="chkShowOverlay" checked /> 인식 마디·노트 오버레이</label>
               <button type="button" class="btn-xs btn-accent" id="btnImgJumpPlayhead" title="현재 재생 중인 평면 채보 위치로 화면 이동">현위치</button>
               <button type="button" class="btn-xs" id="btnImgFit">화면 맞춤</button>
@@ -388,11 +381,11 @@
         <button type="button" class="btn-xs" id="btnCloseGuide">닫기</button>
       </div>
       <div class="modal-body">
-        <h4>1. 플레이 영상 / 유튜브 링크에서 채보·클랩 자동 추출 (추천)</h4>
+        <h4>1. 플레이 영상 / 유튜브 링크에서 채보·클랩 원클릭 자동 추출 (추천)</h4>
         <ol>
-          <li>상단 <strong>4B / 5B / 6B / 8B</strong>를 고른 뒤 <strong>[플레이 영상 열기]</strong>로 녹화본(<code>.mp4</code>/<code>.mkv</code>/<code>.webm</code>)을 열거나, <strong>[유튜브 링크]</strong>에 영상 주소를 붙여넣습니다.</li>
-          <li>기어 영역과 판정선이 자동으로 잡히며, 테두리나 판정선을 마우스로 드래그해 픽셀 단위로 미세 조정할 수 있습니다.</li>
-          <li><strong>[채보·클랩 추출]</strong>을 누르면 단타·롱노트·사이드·8B 트리거·변속(SOFLAN)이 자동 추출되고, 바로 <strong>영상 + 클랩 동시 재생</strong> 및 <strong>[영상+클랩 MP4] / [채보 MP4] / [WAV] / [평면 PNG]</strong> 저장이 가능합니다.</li>
+          <li>상단 <strong>[플레이 영상 열기]</strong>로 녹화본(<code>.mp4</code>/<code>.mkv</code>/<code>.webm</code>)을 선택하거나, <strong>[유튜브 링크]</strong>에 영상 주소를 붙여넣습니다.</li>
+          <li><strong>키 모드(4B/5B/6B/8B)·기어 영역·판정선</strong>을 자동으로 판별한 뒤 곧바로 단타·롱노트·사이드·8B 트리거·변속(SOFLAN)과 클랩음까지 한 번에 추출합니다.</li>
+          <li>필요하면 <strong>[영상 분석 &amp; 검수]</strong> 탭에서 키 모드나 기어 테두리·구간을 수정한 뒤 <strong>[채보·클랩 추출]</strong>로 다시 추출할 수 있습니다.</li>
         </ol>
 
         <h4>2. 권장 녹화 환경 (0.1~0.5ms 최고 정밀도 기준)</h4>
@@ -475,6 +468,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=27"></script>
+  <script src="/static/app.js?v=28"></script>
 </body>
 </html>

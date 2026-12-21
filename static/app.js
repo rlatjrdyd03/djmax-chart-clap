@@ -139,7 +139,6 @@
     scrollSpeed: 2.4,
     scrollMode: "cmod",
     colorMode: "subdivision",
-    planeColorMode: "djmax",
     showSoflan: true,
     editMode: false,
     editSnap: 16,
@@ -237,7 +236,6 @@
     tabBtnImage: document.getElementById("tabBtnImage"),
     tabBtns: document.querySelectorAll(".view-tabs .tab-btn"),
     selColorMode: document.getElementById("selColorMode"),
-    selPlaneColorMode: document.getElementById("selPlaneColorMode"),
     numScrollSpeed: document.getElementById("numScrollSpeed"),
     selScrollMode: document.getElementById("selScrollMode"),
     chkShowSoflan: document.getElementById("chkShowSoflan"),
@@ -1614,7 +1612,7 @@
     seekToFirstNotePreview();
   }
 
-  async function applyLoadedGameplayVideo(info, displayName) {
+  async function applyLoadedGameplayVideo(info, displayName, autoExtract = true) {
     state.hasSourceMedia = true;
     state.videoMeta = info;
     state.videoRoi = info.roi || {
@@ -1638,13 +1636,17 @@
     // Jump to ~18% into video so falling notes are immediately visible for ROI check!
     const previewSec = Math.min(20, (el.videoPlayer.duration || 10) * 0.18);
     seekToMs(previewSec * 1000, false);
-    const detTxt = info.auto_detected ? "기어·판정선 자동 탐지 완료" : "기본 기어 박스 배치됨 (드래그로 맞춰주세요)";
-    setStatus(`${detTxt} — 영역 확인 후 [채보·클랩 추출] 버튼을 누르세요.`);
+    const detTxt = info.auto_detected
+      ? `기어·판정선·${state.mode} 자동 탐지 완료`
+      : "기본 기어 박스 배치됨 (드래그로 맞춰주세요)";
+    setStatus(autoExtract
+      ? `${detTxt} — 채보·클랩 자동 추출을 시작합니다...`
+      : `${detTxt} — 영역 확인 후 [채보·클랩 추출] 버튼을 누르세요.`);
   }
 
   async function uploadGameplayVideoFile(file) {
     pausePlayback();
-    setStatus(`플레이 영상 로드 및 기어 영역 자동 탐지 중: ${file.name} (용량에 따라 수 초 소요)...`);
+    setStatus(`플레이 영상 로드 및 기어·키모드 자동 탐지 중: ${file.name} (용량에 따라 수 초 소요)...`);
     const meta = extractMetaFromFilename(file.name);
     if (meta.mode) {
       state.mode = meta.mode;
@@ -1661,7 +1663,12 @@
       setStatus(`영상 로드 오류: ${info.detail || "알 수 없는 오류"}`);
       return;
     }
+    if (info.detected_mode) {
+      state.mode = info.detected_mode;
+      el.modeBtns.forEach((b) => b.classList.toggle("active", b.dataset.mode === state.mode));
+    }
     await applyLoadedGameplayVideo(info, file.name);
+    await extractChartFromLoadedVideo();
   }
 
   async function importYoutubeVideo() {
@@ -1706,7 +1713,7 @@
       const autoExtract = !!(el.chkYtAutoExtract && el.chkYtAutoExtract.checked);
       el.youtubeModal.hidden = true;
       el.lblYtStatus.hidden = true;
-      await applyLoadedGameplayVideo(info, info.title || info.filename || "youtube.mp4");
+      await applyLoadedGameplayVideo(info, info.title || info.filename || "youtube.mp4", autoExtract);
       if (autoExtract) {
         await extractChartFromLoadedVideo();
       }
@@ -1734,7 +1741,11 @@
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || "탐지 실패");
       state.videoRoi = data.roi;
-      setStatus(data.auto_detected ? "기어·판정선 자동 탐지 완료." : "자동 탐지 실패 — 테두리를 드래그해 맞춰주세요.");
+      if (data.detected_mode) {
+        state.mode = data.detected_mode;
+        el.modeBtns.forEach((b) => b.classList.toggle("active", b.dataset.mode === state.mode));
+      }
+      setStatus(data.auto_detected ? `기어·판정선·${state.mode} 자동 탐지 완료.` : "자동 탐지 실패 — 테두리를 드래그해 맞춰주세요.");
     } catch (err) {
       setStatus(`탐지 오류: ${err.message}`);
     }
@@ -1766,7 +1777,7 @@
           detect_trigger: state.mode === "8B",
           quantize_to_bpm: el.chkVidQuantize.checked,
           max_subdivision: 64,
-          color_mode: state.planeColorMode,
+          color_mode: state.colorMode,
           start_sec: sVal !== "" ? Number(sVal) : null,
           end_sec: eVal !== "" ? Number(eVal) : null,
         }),
@@ -1823,15 +1834,15 @@
           bpm_changes: state.bpmChanges,
           total_measures: state.totalMeasures,
           notes: state.notes,
-          color_mode: state.planeColorMode,
+          color_mode: state.colorMode,
         }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || "평면 채보 렌더 실패");
       if (data.columns) state.columnsOverlay = data.columns;
       await loadChartImageElement(`${data.plane_chart_url}?t=${Date.now()}`, true);
-      const label = state.planeColorMode === "djmax" ? "디맥 원본 색상" : "박자 단위 색상";
-      setStatus(`평면 채보 색상을 [${label}]으로 변경했습니다.`);
+      const label = state.colorMode === "djmax" ? "디맥 건반 색상" : "박자 단위 색상";
+      setStatus(`채보 색상을 [${label}]으로 변경했습니다.`);
     } catch (err) {
       el.lblImageInfo.textContent = prevText;
       setStatus(`평면 채보 색상 변경 오류: ${err.message}`);
@@ -1857,7 +1868,7 @@
           bpm_changes: state.bpmChanges,
           total_measures: state.totalMeasures,
           notes: state.notes,
-          color_mode: state.planeColorMode,
+          color_mode: state.colorMode,
         }),
       });
       const data = await res.json();
@@ -2077,7 +2088,7 @@
           bpm_changes: state.bpmChanges,
           total_measures: state.totalMeasures,
           is_video_chart: state.isVideoChart,
-          plane_color_mode: state.planeColorMode,
+          plane_color_mode: state.colorMode,
           clap_offset_ms: state.audioLatencyMs || 0,
           include_video: state.hasSourceMedia,
           meta: state.videoMeta || {},
@@ -2110,9 +2121,9 @@
 
       state.activeLibraryId = data.item.id;
       el.inputExportTitle.value = data.item.title || "";
-      if (data.item.plane_color_mode && el.selPlaneColorMode) {
-        state.planeColorMode = data.item.plane_color_mode;
-        el.selPlaneColorMode.value = data.item.plane_color_mode;
+      if (data.item.plane_color_mode && el.selColorMode) {
+        state.colorMode = data.item.plane_color_mode;
+        el.selColorMode.value = data.item.plane_color_mode;
       }
 
       if (data.source_media_url) {
@@ -2444,13 +2455,12 @@
 
     // Tabs & Gear Controls
     el.tabBtns.forEach((btn) => btn.addEventListener("click", () => switchTab(btn.dataset.tab)));
-    el.selColorMode.addEventListener("change", () => { state.colorMode = el.selColorMode.value; });
-    if (el.selPlaneColorMode) {
-      el.selPlaneColorMode.addEventListener("change", () => {
-        state.planeColorMode = el.selPlaneColorMode.value;
+    el.selColorMode.addEventListener("change", () => {
+      state.colorMode = el.selColorMode.value;
+      if (!state.isManualCvChart && state.notes.length) {
         refreshPlaneChartPreview();
-      });
-    }
+      }
+    });
     el.numScrollSpeed.addEventListener("change", () => {
       state.scrollSpeed = Math.max(0.4, Math.min(10, Number(el.numScrollSpeed.value) || 2.4));
     });

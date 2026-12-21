@@ -299,9 +299,75 @@ def auto_detect_gear_roi(video_path: Path, mode: str = "4B") -> Dict[str, Any]:
     y0 = max(int(round(h * 0.05)), int(round(sy0 * ds)))
     y_judge = min(h - 2, max(y0 + 120, int(round(sy_judge * ds))))
 
+    # Auto-detect key mode (4B / 5B / 6B / 8B) directly from the already-sampled frames!
+    # Resizes highway interior [sx0..sx1] to width 240 (= LCM of 4, 5, 6) so lane boundaries
+    # align to exact integer columns (60, 48, 40), then checks wide 3-lane crimson trigger bars for 8B.
+    detected_mode = str(mode or "4B").upper()
+    if detected_mode not in ("4B", "5B", "6B", "8B"):
+        detected_mode = "4B"
+    try:
+        hw_w = sx1 - sx0 + 1
+        hy_a = max(0, sy0 + int((sy_judge - sy0) * 0.05))
+        hy_b = max(hy_a + 12, sy0 + int((sy_judge - sy0) * 0.78))
+        if hw_w >= 24 and hy_b > hy_a + 10 and len(valid_frames) >= 4:
+            tw = 240
+            th = max(48, hy_b - hy_a)
+            crops_m = [
+                cv2.resize(samples[i][hy_a:hy_b, sx0 : sx1 + 1], (tw, th), interpolation=cv2.INTER_LINEAR)
+                for i in valid_frames
+            ]
+            st_m = np.stack(crops_m, axis=0).astype(np.float32)
+            bg_m = np.median(st_m, axis=0)
+            del_m = st_m - bg_m[None, :, :, :]
+            df_m = np.max(np.abs(del_m), axis=3)
+            vp_m = np.max(np.clip(del_m, 0.0, 255.0), axis=3)
+
+            bm, gm, rm = st_m[:, :, :, 0], st_m[:, :, :, 1], st_m[:, :, :, 2]
+            is_g_m = (gm > 140.0) & ((gm - rm) > 65.0) & (rm < 105.0)
+            is_r_m = (df_m > 45.0) & (rm > 125.0) & (gm < 115.0) & ((rm - gm) > 65.0) & ((rm - bm) > 20.0)
+            main_m = (vp_m > 55.0) & (~is_g_m) & (~is_r_m)
+
+            vp_clean = np.where((~is_g_m) & (~is_r_m), vp_m, 0.0)
+            dx_note = np.abs(vp_clean[:, :, 2:] - vp_clean[:, :, :-2]) > 40.0
+            hx = np.zeros(tw, dtype=np.float64)
+            hx[1:-1] = dx_note.mean(axis=(0, 1))
+            hx_n = hx / max(1e-6, float(np.max(hx)))
+
+            occ = main_m.mean(axis=(0, 1))
+            occ_n = occ / max(1e-6, float(np.max(occ)))
+
+            bg_gray = bg_m.mean(axis=2)
+            bg_e = np.zeros(tw, dtype=np.float64)
+            bg_e[1:-1] = np.abs(bg_gray[:, 2:] - bg_gray[:, :-2]).mean(axis=0)
+            bg_en = bg_e / max(1e-6, float(np.max(bg_e)))
+
+            m_scores: Dict[int, float] = {}
+            for N in (4, 5, 6):
+                step = tw // N
+                b_edge = float(np.mean([np.max(hx_n[k * step - 4 : k * step + 5]) for k in range(1, N)]))
+                c_edge = float(np.mean([np.mean(hx_n[int((k + 0.5) * step) - 4 : int((k + 0.5) * step) + 5]) for k in range(N)]))
+                b_occ = float(np.mean([np.min(occ_n[k * step - 4 : k * step + 5]) for k in range(1, N)]))
+                c_occ = float(np.mean([np.mean(occ_n[int((k + 0.5) * step) - 4 : int((k + 0.5) * step) + 5]) for k in range(N)]))
+                b_bg = float(np.mean([np.max(bg_en[k * step - 4 : k * step + 5]) for k in range(1, N)]))
+                c_bg = float(np.mean([np.mean(bg_en[int((k + 0.5) * step) - 4 : int((k + 0.5) * step) + 5]) for k in range(N)]))
+                m_scores[N] = 1.0 * (b_edge - c_edge) + 0.8 * (c_occ - b_occ) + 0.35 * (b_bg - c_bg)
+
+            best_N = max(m_scores, key=lambda k_n: m_scores[k_n])
+            if best_N == 6:
+                red_l = is_r_m[:, :, :120].mean(axis=2) > 0.45
+                red_r = is_r_m[:, :, 120:].mean(axis=2) > 0.45
+                trig_rows = int((red_l | red_r).sum())
+                trig_frames = int((red_l.any(axis=1) | red_r.any(axis=1)).sum())
+                detected_mode = "8B" if (trig_frames >= 2 or trig_rows >= 6) else "6B"
+            else:
+                detected_mode = f"{best_N}B"
+    except Exception:
+        pass
+
     return {
         **info,
         "roi": {"x0": x0, "y0": y0, "x1": x1, "y_judge": y_judge},
+        "detected_mode": detected_mode,
         "auto_detected": True,
     }
 
@@ -746,6 +812,16 @@ def extract_chart_from_video(
         rx2_div = int(round((main_count - 2.0) * lane_w_ds))
         gap_slices.append(("L2", max(0, lx2_div - gw), min(cw_ds, lx2_div + gw + 1)))
         gap_slices.append(("R2", max(0, rx2_div - gw), min(cw_ds, rx2_div + gw + 1)))
+    if mode == "5B":
+        # In 5B, SL covers lanes 1, 2, and the LEFT half of Lane 3; SR covers the RIGHT half of Lane 3, 4, 5.
+        # Probing Lane 3's left/right halves separately prevents half-covered SL/SR side tracks from
+        # bleeding into Lane 3 as fake long notes while still catching real Lane 3 notes over SL/SR!
+        c3l_a = int(round(2.14 * lane_w_ds))
+        c3l_b = max(c3l_a + 2, int(round(2.42 * lane_w_ds)))
+        c3r_a = int(round(2.58 * lane_w_ds))
+        c3r_b = max(c3r_a + 2, int(round(2.86 * lane_w_ds)))
+        gap_slices.append(("C3L", c3l_a, min(cw_ds, c3l_b)))
+        gap_slices.append(("C3R", c3r_a, min(cw_ds, c3r_b)))
 
     # Stream cropped & scaled frames directly from bundled FFmpeg
     ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
@@ -949,6 +1025,40 @@ def extract_chart_from_video(
                 mt[trim_t1 + 1 :, :] = False
             masks_trig[trig_name] = mt
             diffs_trig[trig_name] = diff_tr
+
+    # 5B Center-Lane (Lane 3) Side-Track De-bleed:
+    # Because SL covers the left half of Lane 3 and SR covers the right half, averaging across full
+    # Lane 3 turns half-cyan + half-purple bg into a mid-blue/teal smudge that looks like a fake Lane 3 LN!
+    # Whenever only SL (or only SR) is active at (t, y), read Lane 3 strictly from its uncovered half!
+    if mode == "5B" and detect_side and "C3L" in gaps_arr and "C3R" in gaps_arr and "SL" in masks_side and "SR" in masks_side:
+        def _dilate_y2(m2d: np.ndarray) -> np.ndarray:
+            out_m = m2d.copy()
+            for sh_y in (-2, -1, 1, 2):
+                if sh_y > 0:
+                    out_m[:, sh_y:] |= m2d[:, :-sh_y]
+                else:
+                    out_m[:, :sh_y] |= m2d[:, -sh_y:]
+            return out_m
+
+        sl_cov = _dilate_y2(masks_side["SL"])
+        sr_cov = _dilate_y2(masks_side["SR"])
+        only_sl = sl_cov & (~sr_cov)
+        only_sr = sr_cov & (~sl_cov)
+        for cov_mask, half_key in ((only_sl, "C3R"), (only_sr, "C3L")):
+            if not np.any(cov_mask):
+                continue
+            arr_h = gaps_arr[half_key]
+            bg_h = np.median(arr_h[bg_slice_idx], axis=0)
+            diff_h = np.max(np.abs(arr_h - bg_h[None, :, :]), axis=2)
+            bh, gh, rh = arr_h[:, :, 0], arr_h[:, :, 1], arr_h[:, :, 2]
+            is_g_h = (gh > 145.0) & (gh > bh + 8.0) & (rh < 100.0) & ((gh - rh) > 75.0)
+            m_h = (diff_h > 55.0) & (~is_g_h)
+            if trim_t0 > 0:
+                m_h[:trim_t0, :] = False
+            if trim_t1 + 1 < T:
+                m_h[trim_t1 + 1 :, :] = False
+            masks_main["3"] = np.where(cov_mask, m_h, masks_main["3"])
+            diffs_main["3"] = np.where(cov_mask, diff_h, diffs_main["3"])
 
     # 2b. Auto-detect bottom hit-effect / MAX 100% / keybeam clutter zone in active-play videos:
     # In clean recordings, per-row activity stays flat (~1.0x upper highway) all the way to y_judge.

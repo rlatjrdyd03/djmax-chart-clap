@@ -236,7 +236,7 @@ def _download_youtube_to_workspace(raw_url: str, fallback_mode: str = "4B") -> D
         "dest": dest,
         "title": clean_title,
         "raw_title": raw_title,
-        "detected_mode": detected_mode,
+        "detected_mode": detected_mode or probe.get("detected_mode"),
         "probe": probe,
     }
 
@@ -261,6 +261,7 @@ async def api_import_youtube(request: Request) -> JSONResponse:
     dest: Path = res["dest"]
     STATE["source_media_path"] = str(dest)
     return JSONResponse({
+        **res["probe"],
         "ok": True,
         "kind": "source_media",
         "is_video": True,
@@ -269,7 +270,6 @@ async def api_import_youtube(request: Request) -> JSONResponse:
         "raw_title": res["raw_title"],
         "detected_mode": res["detected_mode"],
         "url": f"/workspace/{dest.name}",
-        **res["probe"],
     })
 
 
