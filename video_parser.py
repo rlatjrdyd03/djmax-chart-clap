@@ -284,7 +284,7 @@ def auto_detect_gear_roi(video_path: Path, mode: str = "4B") -> Dict[str, Any]:
         row_luma = strip_bg.mean(axis=(1, 2))
         row_std = strip_bg.mean(axis=2).std(axis=1)
         kern = np.ones(19, dtype=np.float32) / 19.0
-        local_avg = np.convolve(row_luma, kern, mode="same")
+        local_avg = np.convolve(np.pad(row_luma, (9, 9), mode="edge"), kern, mode="valid")
         score_j = (row_luma - local_avg) + 0.35 * row_luma - 0.85 * row_std
         sy_judge = j_lo + int(np.argmax(score_j))
 
@@ -673,7 +673,7 @@ def extract_chart_from_video(
     gap_slices.append(("L", max(0, lx_div - gw), min(cw_ds, lx_div + gw + 1)))
     rx_div = int(round((main_count - 1.0) * lane_w_ds))
     gap_slices.append(("R", max(0, rx_div - gw), min(cw_ds, rx_div + gw + 1)))
-    if mode == "8B":
+    if mode in ("6B", "8B"):
         lx2_div = int(round(2.0 * lane_w_ds))
         rx2_div = int(round((main_count - 2.0) * lane_w_ds))
         gap_slices.append(("L2", max(0, lx2_div - gw), min(cw_ds, lx2_div + gw + 1)))
@@ -832,9 +832,20 @@ def extract_chart_from_video(
         diff = np.max(np.abs(arr - bg[None, :, :]), axis=2)
         b_c, g_c, r_c = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
         if detect_side:
-            # Side tracks in DJMAX skins are vivid green/mint (G > B and G >> R), 100% disjoint from Cyan/White/Gold/Red
+            # Side tracks in DJMAX skins are either vivid green/mint (G > B and G >> R) OR classic
+            # teal/cyan SIDE TRACK boxes spanning BOTH inter-lane gaps (L1|L2 & L2|L3 for 6B SL).
             is_red = (r_c > 125.0) & (g_c < 115.0) & ((r_c - g_c) > 60.0) & ((r_c - b_c) > 15.0)
             ms = (diff > 45.0) & (g_c > b_c + 8.0) & ((g_c - r_c) > 65.0) & (r_c < 105.0) & (~is_red)
+            alt_key_s = side_key + "2"
+            if mode == "6B" and alt_key_s in gaps_arr:
+                arr2_s = gaps_arr[alt_key_s]
+                bg2_s = np.median(arr2_s[bg_slice_idx], axis=0)
+                diff2_s = np.max(np.abs(arr2_s - bg2_s[None, :, :]), axis=2)
+                b2_s, g2_s, r2_s = arr2_s[:, :, 0], arr2_s[:, :, 1], arr2_s[:, :, 2]
+                teal1 = (diff > 45.0) & (g_c >= 0.72 * b_c) & ((g_c - r_c) > 20.0) & (g_c > 95.0) & (~is_red)
+                teal2 = (diff2_s > 45.0) & (g2_s >= 0.72 * b2_s) & ((g2_s - r2_s) > 20.0) & (g2_s > 95.0)
+                ms = ms | (teal1 & teal2)
+                diff = np.maximum(diff, np.where(teal1 & teal2, diff2_s, 0.0))
             if trim_t0 > 0:
                 ms[:trim_t0, :] = False
             if trim_t1 + 1 < T:
@@ -1458,6 +1469,31 @@ def extract_chart_from_video(
             v_times, v_vals, first_n_fr, max(first_n_fr + 10, last_n_fr), fps, v_global,
             dy_exact=dy_exact, is_dup=is_dup,
         )
+
+    # Constant-BPM sanity gate: if a single constant BPM fits ALL 6 time slices of the song cleanly
+    # (global med <= 3.5ms, p85 <= 7.5ms, max slice med <= 5.5ms), then any brief detected speed blip
+    # (e.g. a sparse break, COMBO tick, or 4-lane LN wall) is noise — stay on exact constant BPM!
+    if len(plateaus) >= 2 and len(parsed_notes) >= 30:
+        cand_bpm, cand_off = _estimate_bpm_and_offset(parsed_notes, user_bpm=base_bpm)
+        all_ts = np.array([float(n["time_ms"]) for n in parsed_notes], dtype=np.float64)
+        s16 = 60000.0 / max(1.0, cand_bpm) / 4.0
+        s12 = 60000.0 / max(1.0, cand_bpm) / 3.0
+        e16 = np.abs(((all_ts - cand_off + s16 * 0.5) % s16) - s16 * 0.5)
+        e12 = np.abs(((all_ts - cand_off + s12 * 0.5) % s12) - s12 * 0.5)
+        e_min = np.minimum(e16, e12)
+        g_med = float(np.median(e_min))
+        g_p85 = float(np.percentile(e_min, 85))
+        if g_med <= 3.5 and g_p85 <= 7.5 and float(np.mean(e_min <= 10.0)) >= 0.88:
+            t_lo_g, t_hi_g = float(all_ts[0]), float(all_ts[-1])
+            edges = np.linspace(t_lo_g, t_hi_g, 7)
+            slice_ok = True
+            for si in range(6):
+                sm = (all_ts >= edges[si]) & (all_ts <= edges[si + 1])
+                if int(sm.sum()) >= 8 and float(np.median(e_min[sm])) > 5.5:
+                    slice_ok = False
+                    break
+            if slice_ok:
+                plateaus = []
 
     if len(plateaus) >= 2:
         # SOFLAN song: estimate base_bpm strictly from the opening plateau's notes (or longest plateau)
