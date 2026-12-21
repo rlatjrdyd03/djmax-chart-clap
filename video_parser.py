@@ -1470,6 +1470,54 @@ def extract_chart_from_video(
             dy_exact=dy_exact, is_dup=is_dup,
         )
 
+    # Collapse sparse/empty noise plateaus (e.g. a 1..3s long-note-only intro with <8 main notes and <12%
+    # speed wobble) into their adjacent plateau so empty hold sections never trigger fake SOFLAN ramps!
+    if len(plateaus) >= 2 and parsed_notes:
+        main_ts = np.array([float(n["time_ms"]) for n in parsed_notes if n.get("role") == "main"], dtype=np.float64)
+        changed = True
+        while changed and len(plateaus) >= 2:
+            changed = False
+            for pi_s in range(len(plateaus)):
+                ps_s, pe_s, pv_s = plateaus[pi_s]
+                n_in = int(np.sum((main_ts >= ps_s) & (main_ts <= pe_s)))
+                if n_in >= 8:
+                    continue
+                # Check if this sparse plateau is a <6-note blip sandwiched between two same-speed plateaus
+                # (e.g. 150 -> [0-note 112 blip during long hold] -> 150) — ALWAYS merge regardless of blip speed!
+                same_speed_sandwich = (
+                    pi_s > 0
+                    and pi_s + 1 < len(plateaus)
+                    and n_in < 6
+                    and abs(plateaus[pi_s - 1][2] - plateaus[pi_s + 1][2]) / max(1.0, plateaus[pi_s - 1][2]) < 0.03
+                )
+                # Find closest-speed adjacent neighbor
+                nbrs = []
+                if pi_s > 0:
+                    nbrs.append((abs(pv_s - plateaus[pi_s - 1][2]) / max(1.0, plateaus[pi_s - 1][2]), pi_s - 1))
+                if pi_s + 1 < len(plateaus):
+                    nbrs.append((abs(pv_s - plateaus[pi_s + 1][2]) / max(1.0, plateaus[pi_s + 1][2]), pi_s + 1))
+                nbrs.sort()
+                if same_speed_sandwich or (nbrs and nbrs[0][0] < 0.12):
+                    ni = (pi_s - 1) if same_speed_sandwich else nbrs[0][1]
+                    ns_n, ne_n, nv_n = plateaus[ni]
+                    plateaus[ni] = (min(ns_n, ps_s), max(ne_n, pe_s), nv_n)
+                    plateaus.pop(pi_s)
+                    # Also merge newly adjacent neighbors if they share the same speed (<1.8% diff)
+                    if ni > 0 and abs(plateaus[ni][2] - plateaus[ni - 1][2]) / max(1.0, plateaus[ni - 1][2]) < 0.018:
+                        a_s, a_e, a_v = plateaus[ni - 1]
+                        b_s, b_e, b_v = plateaus[ni]
+                        w_a, w_b = max(1.0, a_e - a_s), max(1.0, b_e - b_s)
+                        plateaus[ni - 1] = (a_s, b_e, (a_v * w_a + b_v * w_b) / (w_a + w_b))
+                        plateaus.pop(ni)
+                    elif ni + 1 < len(plateaus) and abs(plateaus[ni][2] - plateaus[ni + 1][2]) / max(1.0, plateaus[ni][2]) < 0.018:
+                        a_s, a_e, a_v = plateaus[ni]
+                        b_s, b_e, b_v = plateaus[ni + 1]
+                        w_a, w_b = max(1.0, a_e - a_s), max(1.0, b_e - b_s)
+                        plateaus[ni] = (a_s, b_e, (a_v * w_a + b_v * w_b) / (w_a + w_b))
+                        plateaus.pop(ni + 1)
+                    changed = True
+                    break
+
     # Constant-BPM sanity gate: if a single constant BPM fits ALL 6 time slices of the song cleanly
     # (global med <= 3.5ms, p85 <= 7.5ms, max slice med <= 5.5ms), then any brief detected speed blip
     # (e.g. a sparse break, COMBO tick, or 4-lane LN wall) is noise — stay on exact constant BPM!
@@ -1511,8 +1559,9 @@ def extract_chart_from_video(
             eff_bpm = float(base_bpm)
             _, eff_offset = _estimate_bpm_and_offset(same_v_notes or open_notes or parsed_notes, user_bpm=eff_bpm)
         elif len(same_v_notes) >= 35 and (same_v_notes[-1]["time_ms"] - same_v_notes[0]["time_ms"]) >= 8000.0:
-            eff_bpm, _ = _estimate_bpm_and_offset(same_v_notes, user_bpm=None)
-            _, eff_offset = _estimate_bpm_and_offset(open_notes if len(open_notes) >= 12 else same_v_notes, user_bpm=eff_bpm)
+            eff_bpm, eff_offset = _estimate_bpm_and_offset(same_v_notes, user_bpm=None)
+            if len(open_notes) >= 12:
+                _, eff_offset = _estimate_bpm_and_offset(open_notes, user_bpm=eff_bpm)
         else:
             richest_p = max(
                 plateaus,
@@ -1599,16 +1648,22 @@ def extract_chart_from_video(
                         a_seg_i = plat_seg_idx[a_idx] if a_idx < len(plat_seg_idx) else min(a_idx, len(soflan_segs) - 1)
                         anchor_seg = soflan_segs[a_seg_i]
                         anchor_bpm = float(anchor_seg["bpm"])
-                        anchor_mpm = (60000.0 / anchor_bpm) * 4.0
-                        ramp_start_approx_ms = max(anchor_seg["start_ms"] + 200.0, plateaus[a_idx][1] - 1200.0)
-                        m_ramp_0 = math.floor((anchor_seg["start_m"] + (ramp_start_approx_ms - anchor_seg["start_ms"]) / anchor_mpm) * 2.0) / 2.0
-                        m_ramp_0 = max(anchor_seg["start_m"] + 0.5, m_ramp_0)
-                        t_ramp_0 = anchor_seg["start_ms"] + (m_ramp_0 - anchor_seg["start_m"]) * anchor_mpm
+                        # Only rebuild a continuous acceleration/deceleration ramp when BPM genuinely changed (>= 4%)!
+                        # Never hallucinate a fake ramp between two segments of the exact same BPM (e.g. 150 -> 150).
+                        if abs(bpm_i - anchor_bpm) / max(1.0, anchor_bpm) < 0.04:
+                            f_r1 = 0
+                            f_r0 = 0
+                        else:
+                            anchor_mpm = (60000.0 / anchor_bpm) * 4.0
+                            ramp_start_approx_ms = max(anchor_seg["start_ms"] + 200.0, plateaus[a_idx][1] - 1200.0)
+                            m_ramp_0 = math.floor((anchor_seg["start_m"] + (ramp_start_approx_ms - anchor_seg["start_ms"]) / anchor_mpm) * 2.0) / 2.0
+                            m_ramp_0 = max(anchor_seg["start_m"] + 0.5, m_ramp_0)
+                            t_ramp_0 = anchor_seg["start_ms"] + (m_ramp_0 - anchor_seg["start_m"]) * anchor_mpm
 
-                        # Integrate actual `dy_exact` from `t_ramp_0` across the full ramp until plateau `pi` settles
-                        t_scan_max = min(pe_ms - 200.0, ps_ms + 8000.0)
-                        f_r0 = max(trim_t0, int(math.floor(t_ramp_0 * fps / 1000.0)) - 15)
-                        f_r1 = min(trim_t1, int(math.ceil(t_scan_max * fps / 1000.0)))
+                            # Integrate actual `dy_exact` from `t_ramp_0` across the full ramp until plateau `pi` settles
+                            t_scan_max = min(pe_ms - 200.0, ps_ms + 8000.0)
+                            f_r0 = max(trim_t0, int(math.floor(t_ramp_0 * fps / 1000.0)) - 15)
+                            f_r1 = min(trim_t1, int(math.ceil(t_scan_max * fps / 1000.0)))
                         if f_r1 > f_r0 + 30:
                             dy_r = dy_exact[f_r0 : f_r1 + 1].copy()
                             # Guard against duplicate-frame 0.0 whose paired double-step frame was NaN
