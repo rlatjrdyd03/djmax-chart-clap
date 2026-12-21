@@ -1496,17 +1496,35 @@ def extract_chart_from_video(
                 plateaus = []
 
     if len(plateaus) >= 2:
-        # SOFLAN song: estimate base_bpm strictly from the opening plateau's notes (or longest plateau)
+        # SOFLAN song: estimate base_bpm robustly — never trust a tiny sparse intro (<35 notes or <12s)
+        # that could hit _estimate_bpm_and_offset's 160.0 fallback!
+        # First pool all plateaus within +-3.5% of opening speed v_open; if still sparse, scale from the
+        # richest plateau (most notes) by v_open / v_dom (un-doubling >245 BPM octave aliases).
         v_open = plateaus[0][2]
         open_notes = [n for n in parsed_notes if plateaus[0][0] <= n["time_ms"] <= plateaus[0][1]]
-        if len(open_notes) < 10:
-            longest_p = max(plateaus, key=lambda p: p[1] - p[0])
-            base_notes = [n for n in parsed_notes if longest_p[0] <= n["time_ms"] <= longest_p[1]]
-            eff_bpm_dom, _ = _estimate_bpm_and_offset(base_notes or parsed_notes, user_bpm=base_bpm)
-            eff_bpm = round((eff_bpm_dom * (v_open / max(1.0, longest_p[2]))) * 2.0) / 2.0 if base_bpm is None else float(base_bpm)
-            _, eff_offset = _estimate_bpm_and_offset(open_notes or parsed_notes, user_bpm=eff_bpm)
+        same_v_notes: List[Dict[str, Any]] = []
+        for ps_v, pe_v, pv_v in plateaus:
+            if abs(pv_v - v_open) / max(1.0, v_open) <= 0.035:
+                same_v_notes.extend(n for n in parsed_notes if ps_v <= n["time_ms"] <= pe_v)
+
+        if base_bpm is not None:
+            eff_bpm = float(base_bpm)
+            _, eff_offset = _estimate_bpm_and_offset(same_v_notes or open_notes or parsed_notes, user_bpm=eff_bpm)
+        elif len(same_v_notes) >= 35 and (same_v_notes[-1]["time_ms"] - same_v_notes[0]["time_ms"]) >= 8000.0:
+            eff_bpm, _ = _estimate_bpm_and_offset(same_v_notes, user_bpm=None)
+            _, eff_offset = _estimate_bpm_and_offset(open_notes if len(open_notes) >= 12 else same_v_notes, user_bpm=eff_bpm)
         else:
-            eff_bpm, eff_offset = _estimate_bpm_and_offset(open_notes, user_bpm=base_bpm)
+            richest_p = max(
+                plateaus,
+                key=lambda p: sum(1 for n in parsed_notes if p[0] <= n["time_ms"] <= p[1]),
+            )
+            base_notes = [n for n in parsed_notes if richest_p[0] <= n["time_ms"] <= richest_p[1]]
+            eff_bpm_dom, _ = _estimate_bpm_and_offset(base_notes or parsed_notes, user_bpm=None)
+            raw_open_bpm = eff_bpm_dom * (v_open / max(1.0, richest_p[2]))
+            while raw_open_bpm > 245.0:
+                raw_open_bpm *= 0.5
+            eff_bpm = float(round(raw_open_bpm)) if abs(raw_open_bpm - round(raw_open_bpm)) <= 0.45 else (round(raw_open_bpm * 2.0) / 2.0)
+            _, eff_offset = _estimate_bpm_and_offset(open_notes if len(open_notes) >= 8 else (base_notes or parsed_notes), user_bpm=eff_bpm)
 
         # Build piecewise-linear musical timing segments from exact 1-frame speed plateaus!
         # Because `ps_ms` is now accurate to +-1 frame (+-16ms, << 1/8 beat ~200ms!),
