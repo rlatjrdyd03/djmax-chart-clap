@@ -389,6 +389,14 @@
     }
     state.notes.sort((a, b) => a.time_ms - b.time_ms || String(a.lane).localeCompare(String(b.lane)));
     state.notes.forEach((n, idx) => { n.id = idx; });
+    if (state.isVideoChart && remapVideoGrid && state.notes.length > 0) {
+      let maxM = 1;
+      for (const n of state.notes) {
+        const endM = Math.ceil((n.measure || 0) + (n.pos || 0) + (n.duration || 0) - 1e-4);
+        if (endM > maxM) maxM = endM;
+      }
+      state.totalMeasures = Math.max(1, maxM);
+    }
 
     const maxNoteMs = state.notes.reduce((acc, n) => Math.max(acc, n.end_time_ms || n.time_ms), 4000);
     const measEndMs = measurePosToMs(Math.max(1, state.totalMeasures), segs);
@@ -1472,12 +1480,14 @@
       inp.addEventListener("change", () => {
         state.bpmChanges[Number(inp.dataset.soflanM)].measure = Math.max(0, (Number(inp.value) || 1) - 1);
         recomputeAllNoteTimings(true);
+        schedulePlanePreviewRefresh();
       });
     });
     el.bpmChangeList.querySelectorAll("[data-soflan-b]").forEach((inp) => {
       inp.addEventListener("change", () => {
         state.bpmChanges[Number(inp.dataset.soflanB)].bpm = Math.max(10, Number(inp.value) || 160);
         recomputeAllNoteTimings(true);
+        schedulePlanePreviewRefresh();
       });
     });
     el.bpmChangeList.querySelectorAll("[data-soflan-del]").forEach((btn) => {
@@ -1485,6 +1495,7 @@
         state.bpmChanges.splice(Number(btn.dataset.soflanDel), 1);
         renderSoflanList();
         recomputeAllNoteTimings(true);
+        schedulePlanePreviewRefresh();
       });
     });
   }
@@ -1787,6 +1798,15 @@
       el.btnExtractFromVideo.disabled = false;
       el.btnExtractFromVideo.textContent = "채보·클랩 추출";
     }
+  }
+
+  let planeRefreshTimer = null;
+  function schedulePlanePreviewRefresh() {
+    if (state.isManualCvChart || !state.notes.length) return;
+    clearTimeout(planeRefreshTimer);
+    planeRefreshTimer = setTimeout(() => {
+      refreshPlaneChartPreview();
+    }, 180);
   }
 
   async function refreshPlaneChartPreview() {
@@ -2402,6 +2422,7 @@
     el.numBpm.addEventListener("change", () => {
       state.baseBpm = Math.max(10, Number(el.numBpm.value) || 160);
       recomputeAllNoteTimings(true);
+      schedulePlanePreviewRefresh();
     });
     el.btnToggleSoflan.addEventListener("click", () => {
       el.soflanWrap.hidden = !el.soflanWrap.hidden;
@@ -2412,6 +2433,7 @@
       state.bpmChanges.push({ measure: curM, bpm: state.baseBpm });
       renderSoflanList();
       recomputeAllNoteTimings(true);
+      schedulePlanePreviewRefresh();
     });
 
     // Manual CV
