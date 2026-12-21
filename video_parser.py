@@ -344,15 +344,45 @@ def _estimate_bpm_and_offset(
             if len(valid) < 5:
                 bpm = 160.0
             else:
-                coarse: List[Tuple[float, float]] = []
+                coarse16: List[Tuple[float, float]] = []
+                coarse12: List[Tuple[float, float]] = []
+                coarse8: List[Tuple[float, float]] = []
                 for cand in np.linspace(80.0, 240.0, 321):  # 0.5 BPM grid
                     beat_ms = 60000.0 / cand
                     q_step = beat_ms / 4.0  # 1/16 note
-                    rem = np.abs(valid - np.round(valid / q_step) * q_step)
-                    sc = float(np.mean(rem < min(10.0, q_step * 0.14)))
-                    coarse.append((sc, float(cand)))
-                coarse.sort(key=lambda x: -x[0])
-                top_cands = [c for _, c in coarse[:18]]
+                    t_step = beat_ms / 3.0  # 1/12 triplet / swing
+                    e_step = beat_ms / 2.0  # 1/8 half-beat (immune to arbitrary swing ratio!)
+                    rem16 = np.abs(valid - np.round(valid / q_step) * q_step)
+                    rem12 = np.abs(valid - np.round(valid / t_step) * t_step)
+                    rem8 = np.abs(valid - np.round(valid / e_step) * e_step)
+                    sc16 = float(np.mean(rem16 < min(10.0, q_step * 0.14)))
+                    sc12 = float(np.mean(rem12 < min(10.0, t_step * 0.12)))
+                    sc8 = float(np.mean(rem8 < min(10.0, e_step * 0.09)))
+                    coarse16.append((sc16, float(cand)))
+                    coarse12.append((sc12, float(cand)))
+                    coarse8.append((sc8, float(cand)))
+                def _pick_nms_peaks(scored: List[Tuple[float, float]], k: int, min_sep: float = 2.0) -> List[float]:
+                    scored.sort(key=lambda x: -x[0])
+                    picked: List[float] = []
+                    for _sc, bv in scored:
+                        if all(abs(bv - p) >= min_sep for p in picked):
+                            picked.append(bv)
+                            if len(picked) >= k:
+                                break
+                    return picked
+
+                peaks16 = _pick_nms_peaks(coarse16, 10)
+                peaks12 = _pick_nms_peaks(coarse12, 6)
+                peaks8 = _pick_nms_peaks(coarse8, 6)
+                # Always include 2/3 & 1/2 musical sub-harmonics of the top peaks so swing/bounce songs
+                # (e.g. 126 BPM whose 1.5x harmonic 189 BPM dominates 1/16 IOIs) always enter Stage 2!
+                sub_harms: List[float] = []
+                for p_b in peaks16[:6]:
+                    for mult in (2.0 / 3.0, 0.5):
+                        sh = round(p_b * mult * 2.0) / 2.0
+                        if 75.0 <= sh <= 240.0:
+                            sub_harms.append(sh)
+                top_cands = list(dict.fromkeys(peaks16 + peaks12 + peaks8 + sub_harms))
 
                 # Stage 2: Global phase-coherence lock across the full song!
                 arr_all = np.array(uniq, dtype=np.float64)
@@ -406,19 +436,35 @@ def _estimate_bpm_and_offset(
                 else:
                     bpm = round(best_bpm, 1)
 
-                # High-BPM (>240 BPM, up to 330 BPM) un-halving:
-                # Stage 1..3 searches 80..240 BPM so normal 120..160 BPM songs never wrongly double.
-                # However, genuine 250..320 BPM boss songs (e.g. Rhapsody for The VEndetta 280/290 BPM)
-                # get halved to 125..160 BPM, turning regular 1/16 streams into massive 1/32 bursts.
-                # Double only when true 1/32 IOIs (>=10% of all IOIs AND >=25% of 1/16 IOIs) dominate!
-                if 120.0 <= bpm <= 165.0 and len(uniq) >= 30:
-                    iois_hi = iois[(iois >= 35.0) & (iois <= 800.0)]
+                # High-BPM (>240 BPM, up to 350 BPM) un-halving:
+                # Stage 1..3 searches 80..240 BPM so normal 120..175 BPM songs never wrongly double.
+                # However, genuine 250..340 BPM songs (e.g. Marry me, Nightmare 250..284, Rhapsody 280,
+                # Carrot Carrot 337) get halved to 120..175 BPM, shifting their primary 1/16 grid onto
+                # odd 1/32 ticks — which destructively cancels r4 while constructively boosting r8 (r8 > r4)!
+                if 120.0 <= bpm <= 175.0 and len(uniq) >= 30:
+                    iois_hi = iois[(iois >= 30.0) & (iois <= 800.0)]
                     if len(iois_hi) >= 20:
-                        st16 = 60000.0 / bpm / 4.0
+                        bms_h = 60000.0 / bpm
+                        st16 = bms_h / 4.0
+                        st24 = bms_h / 6.0
                         st32 = st16 * 0.5
-                        f32 = float(np.mean(np.abs(iois_hi - st32) <= min(8.0, st32 * 0.16)))
                         f16 = float(np.mean(np.abs(iois_hi - st16) <= min(10.0, st16 * 0.15)))
-                        if f32 >= 0.10 and (f32 / max(0.01, f16)) >= 0.25:
+                        f24 = float(np.mean(np.abs(iois_hi - st24) <= min(8.0, st24 * 0.16)))
+                        f32 = float(np.mean(np.abs(iois_hi - st32) <= min(8.0, st32 * 0.16)))
+                        a_h = arr_all * (2.0 * math.pi / bms_h)
+                        r2_h = float(abs(np.mean(np.exp(1j * (2.0 * a_h)))))
+                        r4_h = float(abs(np.mean(np.exp(1j * (4.0 * a_h)))))
+                        r8_h = float(abs(np.mean(np.exp(1j * (8.0 * a_h)))))
+                        cond_stream = (f32 >= 0.10 and (f32 / max(0.01, f16)) >= 0.18 and r8_h > r4_h)
+                        cond_jazz = (
+                            r8_h >= 0.75 * r4_h
+                            and r2_h < 0.15
+                            and f16 >= 0.35
+                            and f24 >= 0.12
+                            and f32 >= 0.035
+                            and (f24 + f32) >= 0.20
+                        )
+                        if cond_stream or cond_jazz:
                             bpm = round(bpm * 2.0, 2)
                             if abs(bpm - round(bpm)) <= 0.45:
                                 bpm = float(round(bpm))
@@ -996,20 +1042,36 @@ def extract_chart_from_video(
         prev_t = t
 
     # Measure robust multi-frame velocity v_local over ~0.16s spans (cancels 30fps phase jitter!)
+    # Skip stationary UI boxes (e.g. countdown key guides "LEFT Shift / A S D" sitting at identical y
+    # across consecutive frames) so fading key guides before Note 1 never inject bogus 5 px/frame velocities!
+    def _is_static_run(r_list_adj: List[Tuple[int, int, float, float]], yt_f: float, yb_f: float) -> bool:
+        for _ayt, _ayb, ayt_f, ayb_f in r_list_adj:
+            if abs(ayb_f - yb_f) < 1.5 and abs(ayt_f - yt_f) < 1.5:
+                return True
+        return False
+
     span = max(4, int(round(fps * 0.16)))  # ~5 frames at 30fps, ~10 frames at 60fps
     for t in range(0, T - span):
         if is_dup[t] or is_dup[t + span]:
             continue
+        t_adj1 = t + 1 if (t + 1 < T and not is_dup[t + 1]) else (t + 2 if t + 2 < T else t)
+        t_adj2 = t + span - 1 if (t + span - 1 >= 0 and not is_dup[t + span - 1]) else (t + span - 2 if t + span - 2 >= 0 else t + span)
         for k in lane_keys:
             r1 = runs_main[k][t]
             r2 = runs_main[k][t + span]
             if not r1 or not r2:
                 continue
-            for _yt1, yb1, _yt1f, yb1f in r1:
+            r1_adj = runs_main[k][t_adj1] if t_adj1 != t else []
+            r2_adj = runs_main[k][t_adj2] if t_adj2 != (t + span) else []
+            for _yt1, yb1, yt1f, yb1f in r1:
                 if yb1 > y_scan_lim - v_nom * span * 0.85:
                     continue
-                for _yt2, yb2, _yt2f, yb2f in r2:
+                if r1_adj and _is_static_run(r1_adj, yt1f, yb1f):
+                    continue
+                for _yt2, yb2, yt2f, yb2f in r2:
                     if yb2 >= y_scan_lim - 8:
+                        continue
+                    if r2_adj and _is_static_run(r2_adj, yt2f, yb2f):
                         continue
                     v_cand = (yb2f - yb1f) / float(span)
                     if 0.25 * v_nom <= v_cand <= 3.0 * v_nom:
@@ -1050,11 +1112,15 @@ def extract_chart_from_video(
             r2 = runs_main[k][t]
             if not r1 or not r2:
                 continue
-            for _yt1, yb1, _yt1f, yb1f in r1:
+            for _yt1, yb1, yt1f, yb1f in r1:
                 if not (6 < yb1 < y_scan_lim - 8):
                     continue
-                for _yt2, yb2, _yt2f, yb2f in r2:
+                if _is_static_run(r2, yt1f, yb1f):
+                    continue
+                for _yt2, yb2, yt2f, yb2f in r2:
                     if not (6 < yb2 < y_scan_lim - 8):
+                        continue
+                    if _is_static_run(r1, yt2f, yb2f):
                         continue
                     dy = yb2f - yb1f
                     if 0.22 * v_global <= dy <= 3.5 * v_global:
@@ -1597,7 +1663,7 @@ def extract_chart_from_video(
             base_notes = [n for n in parsed_notes if richest_p[0] <= n["time_ms"] <= richest_p[1]]
             eff_bpm_dom, _ = _estimate_bpm_and_offset(base_notes or parsed_notes, user_bpm=None)
             raw_open_bpm = eff_bpm_dom * (v_open / max(1.0, richest_p[2]))
-            while raw_open_bpm > 330.0:
+            while raw_open_bpm > 360.0:
                 raw_open_bpm *= 0.5
             eff_bpm = float(round(raw_open_bpm)) if abs(raw_open_bpm - round(raw_open_bpm)) <= 0.45 else (round(raw_open_bpm * 2.0) / 2.0)
             _, eff_offset = _estimate_bpm_and_offset(open_notes if len(open_notes) >= 8 else (base_notes or parsed_notes), user_bpm=eff_bpm)
