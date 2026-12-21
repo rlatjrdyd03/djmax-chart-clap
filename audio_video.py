@@ -13,6 +13,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 import math
+import re
 import subprocess
 import wave
 import cv2
@@ -122,6 +123,117 @@ def load_custom_wav_sample(wav_path: Path, sr: int = SAMPLE_RATE) -> np.ndarray:
     return (arr[:sr] / peak * 0.92).astype(np.float32)
 
 
+def _prepare_clap_events(
+    notes: List[Dict[str, Any]],
+    duration_sec: float,
+    preset: str = "woodblock",
+    distinct_side_trigger: bool = True,
+    metronome_guide: bool = False,
+    base_bpm: float = 160.0,
+    offset_ms: float = 0.0,
+    custom_sample: Optional[np.ndarray] = None,
+    sr: int = SAMPLE_RATE,
+    clap_offset_ms: float = 0.0,
+) -> List[Tuple[int, np.ndarray, float, float]]:
+    """
+    Build a sorted list of (start_sample_idx, mono_sample_arr, gain_l, gain_r) hit events.
+    Shared by both in-memory `synthesize_clap_track` and O(1)-RAM chunked streaming exports.
+    """
+    main_snd = custom_sample if custom_sample is not None else build_percussion_sample(preset, sr=sr)
+    side_snd = build_percussion_sample("rimshot" if preset != "rimshot" else "clap", sr=sr)
+    metro_hi = build_percussion_sample("click", sr=sr) * 0.42
+    metro_lo = sp_signal.resample(metro_hi, int(len(metro_hi) * 1.32)).astype(np.float32) * 0.72
+
+    # Group notes within 1.8ms into simultaneous hit events so chords don't clip or phase-comb
+    shift_ms = float(clap_offset_ms)
+    sorted_notes = sorted(notes, key=lambda n: float(n["time_ms"]))
+    grouped_events: List[Tuple[float, List[Dict[str, Any]]]] = []
+    for n in sorted_notes:
+        t_ms = float(n["time_ms"]) + shift_ms
+        if t_ms < 0:
+            continue
+        if grouped_events and abs(t_ms - grouped_events[-1][0]) <= 1.8:
+            grouped_events[-1][1].append(n)
+        else:
+            grouped_events.append((t_ms, [n]))
+
+    events: List[Tuple[int, np.ndarray, float, float]] = []
+    for t_ms, grp in grouped_events:
+        idx = int(round((t_ms / 1000.0) * sr))
+        if idx < 0:
+            continue
+
+        has_main = any(g.get("role", "main") == "main" for g in grp)
+        has_special = any(g.get("role", "main") in ("side", "trigger") for g in grp)
+        chord_boost = 1.14 if len(grp) >= 2 else 1.0
+
+        if distinct_side_trigger and has_special:
+            # Slight stereo spatial hint for L vs R side/trigger
+            has_left = any(g.get("lane") in ("SL", "TL") for g in grp)
+            has_right = any(g.get("lane") in ("SR", "TR") for g in grp)
+            pan_l = 1.08 if has_left and not has_right else (0.78 if has_right and not has_left else 0.95)
+            pan_r = 1.08 if has_right and not has_left else (0.78 if has_left and not has_right else 0.95)
+            events.append((idx, side_snd, 0.92 * pan_l * chord_boost, 0.92 * pan_r * chord_boost))
+            if has_main:
+                events.append((idx, main_snd, 0.72, 0.72))
+        else:
+            events.append((idx, main_snd, chord_boost, chord_boost))
+
+    if metronome_guide and base_bpm > 1.0 and duration_sec > 0.0:
+        beat_sec = 60.0 / float(base_bpm)
+        t_cur = max(0.0, (float(offset_ms) + shift_ms) / 1000.0)
+        beat_idx = 0
+        while t_cur < duration_sec:
+            idx = int(round(t_cur * sr))
+            snd = metro_hi if (beat_idx % 4 == 0) else metro_lo
+            if idx >= 0:
+                events.append((idx, snd, 1.0, 1.0))
+            t_cur += beat_sec
+            beat_idx += 1
+
+    events.sort(key=lambda e: e[0])
+    return events
+
+
+def _render_clap_events_into_chunk(
+    chunk: np.ndarray,
+    chunk_start: int,
+    events: List[Tuple[int, np.ndarray, float, float]],
+    gain: float = 1.0,
+) -> None:
+    """Add all clap/metronome events overlapping [chunk_start, chunk_start + len(chunk)) in-place."""
+    if gain == 0.0 or not events:
+        return
+    c_len = len(chunk)
+    chunk_end = chunk_start + c_len
+    for ev_start, snd, gl, gr in events:
+        if ev_start >= chunk_end:
+            break
+        ev_end = ev_start + len(snd)
+        if ev_end <= chunk_start:
+            continue
+        ov_start = max(chunk_start, ev_start)
+        ov_end = min(chunk_end, ev_end)
+        s0 = ov_start - ev_start
+        s1 = ov_end - ev_start
+        c0 = ov_start - chunk_start
+        c1 = ov_end - chunk_start
+        seg = snd[s0:s1]
+        chunk[c0:c1, 0] += seg * (gl * gain)
+        chunk[c0:c1, 1] += seg * (gr * gain)
+
+
+def _limit_and_convert_chunk_int16(chunk: np.ndarray) -> np.ndarray:
+    """Apply transparent soft-knee ceiling limiter (>0.90) in-place on a small chunk and convert to int16."""
+    abs_m = np.abs(chunk)
+    over = abs_m > 0.90
+    if np.any(over):
+        chunk[over] = np.sign(chunk[over]) * (0.90 + 0.09 * np.tanh((abs_m[over] - 0.90) / 0.15))
+    np.multiply(chunk, 32767.0, out=chunk)
+    np.clip(chunk, -32768.0, 32767.0, out=chunk)
+    return chunk.astype(np.int16)
+
+
 def synthesize_clap_track(
     notes: List[Dict[str, Any]],
     duration_sec: float,
@@ -138,109 +250,331 @@ def synthesize_clap_track(
     Synthesize a stereo float32 clap track (shape [N, 2]) at 48,000 Hz with 0.02ms sample accuracy.
     `clap_offset_ms` shifts clap & metronome hits relative to music/video (negative = earlier, positive = later).
     """
-    total_samples = max(int(math.ceil(duration_sec * sr)) + sr, sr)
-    mix_l = np.zeros(total_samples, dtype=np.float32)
-    mix_r = np.zeros(total_samples, dtype=np.float32)
-
-    main_snd = custom_sample if custom_sample is not None else build_percussion_sample(preset, sr=sr)
-    side_snd = build_percussion_sample("rimshot" if preset != "rimshot" else "clap", sr=sr)
-    metro_hi = build_percussion_sample("click", sr=sr) * 0.42
-    metro_lo = sp_signal.resample(metro_hi, int(len(metro_hi) * 1.32)).astype(np.float32) * 0.72
-
-    # Group notes within 2ms into simultaneous hit events so chords don't clip or phase-comb
-    shift_ms = float(clap_offset_ms)
-    sorted_notes = sorted(notes, key=lambda n: float(n["time_ms"]))
-    grouped_events: List[Tuple[float, List[Dict[str, Any]]]] = []
-    for n in sorted_notes:
-        t_ms = float(n["time_ms"]) + shift_ms
-        if t_ms < 0:
-            continue
-        if grouped_events and abs(t_ms - grouped_events[-1][0]) <= 1.8:
-            grouped_events[-1][1].append(n)
-        else:
-            grouped_events.append((t_ms, [n]))
-
-    for t_ms, grp in grouped_events:
-        idx = int(round((t_ms / 1000.0) * sr))
-        if idx < 0 or idx >= total_samples - 8:
-            continue
-
-        has_main = any(g.get("role", "main") == "main" for g in grp)
-        has_special = any(g.get("role", "main") in ("side", "trigger") for g in grp)
-        chord_boost = 1.14 if len(grp) >= 2 else 1.0
-
-        if distinct_side_trigger and has_special:
-            # Slight stereo spatial hint for L vs R side/trigger!
-            has_left = any(g.get("lane") in ("SL", "TL") for g in grp)
-            has_right = any(g.get("lane") in ("SR", "TR") for g in grp)
-            pan_l = 1.08 if has_left and not has_right else (0.78 if has_right and not has_left else 0.95)
-            pan_r = 1.08 if has_right and not has_left else (0.78 if has_left and not has_right else 0.95)
-
-            end_s = min(total_samples, idx + len(side_snd))
-            sl = end_s - idx
-            mix_l[idx:end_s] += side_snd[:sl] * (0.92 * pan_l * chord_boost)
-            mix_r[idx:end_s] += side_snd[:sl] * (0.92 * pan_r * chord_boost)
-            if has_main:
-                end_m = min(total_samples, idx + len(main_snd))
-                ml = end_m - idx
-                mix_l[idx:end_m] += main_snd[:ml] * 0.72
-                mix_r[idx:end_m] += main_snd[:ml] * 0.72
-        else:
-            end_m = min(total_samples, idx + len(main_snd))
-            ml = end_m - idx
-            mix_l[idx:end_m] += main_snd[:ml] * chord_boost
-            mix_r[idx:end_m] += main_snd[:ml] * chord_boost
-
-    if metronome_guide and base_bpm > 1.0:
-        beat_sec = 60.0 / float(base_bpm)
-        t_cur = max(0.0, (float(offset_ms) + shift_ms) / 1000.0)
-        beat_idx = 0
-        while t_cur < duration_sec:
-            idx = int(round(t_cur * sr))
-            snd = metro_hi if (beat_idx % 4 == 0) else metro_lo
-            if 0 <= idx < total_samples - len(snd):
-                mix_l[idx:idx + len(snd)] += snd
-                mix_r[idx:idx + len(snd)] += snd
-            t_cur += beat_sec
-            beat_idx += 1
-
-    target_len = int(round(duration_sec * sr))
-    stereo = np.stack([mix_l[:target_len], mix_r[:target_len]], axis=1)
+    target_len = max(1, int(round(duration_sec * sr)))
+    stereo = np.zeros((target_len, 2), dtype=np.float32)
+    events = _prepare_clap_events(
+        notes=notes,
+        duration_sec=duration_sec,
+        preset=preset,
+        distinct_side_trigger=distinct_side_trigger,
+        metronome_guide=metronome_guide,
+        base_bpm=base_bpm,
+        offset_ms=offset_ms,
+        custom_sample=custom_sample,
+        sr=sr,
+        clap_offset_ms=clap_offset_ms,
+    )
+    _render_clap_events_into_chunk(stereo, 0, events, gain=1.0)
     return stereo
+
+
+_RE_AUDIO_STREAM = re.compile(
+    r"^\s*Stream #0:\d+(?:\[[^\]]+\])?(?:\([^)]*\))?:\s*Audio:",
+    re.MULTILINE,
+)
+_RE_VIDEO_STREAM = re.compile(
+    r"^\s*Stream #0:\d+(?:\[[^\]]+\])?(?:\([^)]*\))?:\s*Video:",
+    re.MULTILINE,
+)
+_RE_DURATION = re.compile(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)")
+_RE_TIME_PROGRESS = re.compile(r"time=(\d+):(\d+):(\d+(?:\.\d+)?)")
+
+
+def _hms_to_sec(h: str, m: str, s: str) -> float:
+    return int(h) * 3600.0 + int(m) * 60.0 + float(s)
+
+
+def _probe_media_info(media_path: Path) -> Dict[str, Any]:
+    """Fast single-call FFmpeg stderr probe for stream counts and container duration."""
+    ffmpeg = get_ffmpeg()
+    proc = subprocess.run(
+        [ffmpeg, "-nostdin", "-hide_banner", "-i", str(media_path)],
+        capture_output=True,
+        text=True,
+        errors="replace",
+    )
+    stderr = proc.stderr or ""
+    n_audio = len(_RE_AUDIO_STREAM.findall(stderr))
+    has_video = bool(_RE_VIDEO_STREAM.search(stderr))
+    container_dur: Optional[float] = None
+    m_dur = _RE_DURATION.search(stderr)
+    if m_dur:
+        d = _hms_to_sec(m_dur.group(1), m_dur.group(2), m_dur.group(3))
+        if math.isfinite(d) and d > 0.0:
+            container_dur = d
+    return {
+        "n_audio": n_audio,
+        "has_video": has_video,
+        "container_dur": container_dur,
+    }
+
+
+def _probe_video_duration_sec(media_path: Path, container_dur: Optional[float] = None) -> float:
+    """
+    Determine reliable video duration in seconds, safely handling duration-less / crash-truncated MKVs
+    where OpenCV's CAP_PROP_FRAME_COUNT returns 0 or huge negative garbage values.
+    """
+    if container_dur is not None and math.isfinite(container_dur) and container_dur > 0.0:
+        return float(container_dur)
+
+    # Check OpenCV metadata only when both fps and frame count are sane positive finite numbers
+    cap = cv2.VideoCapture(str(media_path))
+    cv_fps = cap.get(cv2.CAP_PROP_FPS)
+    cv_frames = cap.get(cv2.CAP_PROP_FRAME_COUNT)
+    cap.release()
+    if (
+        cv_fps is not None
+        and cv_frames is not None
+        and math.isfinite(cv_fps)
+        and math.isfinite(cv_frames)
+        and 1.0 <= cv_fps <= 1000.0
+        and 0.0 < cv_frames < 1e9
+    ):
+        dur = float(cv_frames) / float(cv_fps)
+        if dur > 0.0:
+            return dur
+
+    # Fast packet-level null remux (no video decode) to derive exact duration of duration-less MKVs
+    ffmpeg = get_ffmpeg()
+    proc = subprocess.run(
+        [ffmpeg, "-nostdin", "-i", str(media_path), "-map", "0:v:0", "-c", "copy", "-f", "null", "-"],
+        capture_output=True,
+        text=True,
+        errors="replace",
+    )
+    times = _RE_TIME_PROGRESS.findall(proc.stderr or "")
+    if times:
+        h, m, s = times[-1]
+        dur = _hms_to_sec(h, m, s)
+        if math.isfinite(dur) and dur > 0.0:
+            return dur
+
+    return 1.0
+
+
+def _select_best_audio_stream(media_path: Path, n_audio: int) -> int:
+    """
+    When a recording (e.g. 2-track OBS MKV) has multiple audio streams and the default track
+    is a silent microphone, quickly sample each track at 8kHz mono and pick the highest-RMS track.
+    """
+    ffmpeg = get_ffmpeg()
+
+    def _measure_tracks(limit_sec: Optional[int]) -> List[float]:
+        rms_list: List[float] = []
+        for idx in range(n_audio):
+            cmd = [ffmpeg, "-nostdin", "-v", "error", "-i", str(media_path), "-map", f"0:a:{idx}", "-vn"]
+            if limit_sec is not None:
+                cmd += ["-t", str(limit_sec)]
+            cmd += ["-ac", "1", "-ar", "8000", "-f", "f32le", "pipe:1"]
+            proc = subprocess.run(cmd, capture_output=True)
+            if proc.returncode == 0 and len(proc.stdout) >= 4:
+                samples = np.frombuffer(proc.stdout, dtype=np.float32)
+                rms = float(np.sqrt(np.mean(samples * samples))) if len(samples) > 0 else 0.0
+            else:
+                rms = 0.0
+            rms_list.append(rms)
+        return rms_list
+
+    # Fast 30s probe first; if all tracks are silent in the first 30s, scan full tracks
+    rms_scores = _measure_tracks(30)
+    if max(rms_scores, default=0.0) < 1e-6:
+        rms_scores = _measure_tracks(None)
+
+    best_idx = int(np.argmax(rms_scores)) if rms_scores else 0
+    return best_idx
+
+
+def _read_exact(stream: Any, n_bytes: int) -> bytes:
+    """Read exactly n_bytes from a binary pipe stream, returning fewer only at EOF."""
+    chunks: List[bytes] = []
+    remaining = n_bytes
+    while remaining > 0:
+        chunk = stream.read(remaining)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks) if len(chunks) > 1 else (chunks[0] if chunks else b"")
 
 
 def extract_media_audio_pcm(media_path: Path, sr: int = SAMPLE_RATE) -> Tuple[np.ndarray, float]:
     """
     Decode audio track from any video/audio file using bundled FFmpeg into float32 stereo [N, 2].
-    If the video has no audio stream, returns silent stereo matching the video duration.
+    - Preserves audio stream start_time alignment (pads leading silence via aresample=async=1:first_pts=0).
+    - Automatically selects the non-silent / loudest audio stream on multi-track OBS recordings.
+    - If the video has no audio stream, returns silent stereo matching the true video duration
+      (including duration-less / crash-truncated MKVs).
     """
     ffmpeg = get_ffmpeg()
-    cmd = [
-        ffmpeg,
-        "-nostdin",
-        "-v", "error",
-        "-i", str(media_path),
-        "-vn",
-        "-ac", "2",
-        "-ar", str(sr),
-        "-f", "f32le",
-        "pipe:1",
-    ]
-    proc = subprocess.run(cmd, capture_output=True)
-    if proc.returncode == 0 and len(proc.stdout) >= 8:
-        pcm = np.frombuffer(proc.stdout, dtype=np.float32)
-        n_frames = len(pcm) // 2
-        stereo = pcm[:n_frames * 2].reshape(n_frames, 2).copy()
-        return stereo, float(n_frames) / float(sr)
+    info = _probe_media_info(media_path)
+    n_audio = info["n_audio"]
 
-    # Fallback: check video duration via OpenCV if silent video
-    cap = cv2.VideoCapture(str(media_path))
-    fps = cap.get(cv2.CAP_PROP_FPS) or 60.0
-    frames = cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0
-    cap.release()
-    dur = max(1.0, float(frames) / float(fps))
+    if n_audio > 0:
+        stream_idx = 0 if n_audio == 1 else _select_best_audio_stream(media_path, n_audio)
+        cmd = [
+            ffmpeg,
+            "-nostdin",
+            "-v", "error",
+            "-i", str(media_path),
+            "-map", f"0:a:{stream_idx}",
+            "-vn",
+            "-af", "aresample=async=1:first_pts=0",
+            "-ac", "2",
+            "-ar", str(sr),
+            "-f", "f32le",
+            "pipe:1",
+        ]
+        # Stream directly into a single bytearray so np.frombuffer yields a writable array with ZERO .copy()
+        buf = bytearray()
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            assert proc.stdout is not None
+            while True:
+                chunk = proc.stdout.read(4 * 1024 * 1024)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+            proc.stdout.close()
+            if proc.stderr is not None:
+                proc.stderr.close()
+            rc = proc.wait()
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        if rc == 0 and len(buf) >= 8:
+            n_frames = len(buf) // 8
+            usable = n_frames * 8
+            if len(buf) != usable:
+                del buf[usable:]
+            stereo = np.frombuffer(buf, dtype=np.float32).reshape(n_frames, 2)
+            return stereo, float(n_frames) / float(sr)
+
+    # Fallback: silent stereo matching true video duration (guards duration-less MKVs)
+    dur = max(1.0, _probe_video_duration_sec(media_path, container_dur=info["container_dur"]))
     n_frames = int(round(dur * sr))
     return np.zeros((n_frames, 2), dtype=np.float32), dur
+
+
+def _stream_mix_media_to_wav(
+    out_wav: Path,
+    source_media: Optional[Path],
+    notes: List[Dict[str, Any]],
+    min_dur_sec: float,
+    preset: str = "woodblock",
+    distinct_side_trigger: bool = True,
+    metronome_guide: bool = False,
+    base_bpm: float = 160.0,
+    offset_ms: float = 0.0,
+    music_gain: float = 0.85,
+    clap_gain: float = 1.15,
+    custom_sample: Optional[np.ndarray] = None,
+    clap_offset_ms: float = 0.0,
+    sr: int = SAMPLE_RATE,
+    media_info: Optional[Dict[str, Any]] = None,
+) -> float:
+    """
+    O(1)-memory streaming audio mixer: decodes source media audio in 4-second chunks from FFmpeg,
+    synthesizes overlapping clap/metronome hits directly into each chunk, applies the soft-knee
+    limiter in-place, and writes 16-bit PCM WAV frames directly to disk.
+    Returns total written duration in seconds.
+    """
+    info = media_info
+    if source_media is not None and source_media.exists() and info is None:
+        info = _probe_media_info(source_media)
+
+    n_audio = info["n_audio"] if (info is not None and source_media is not None and source_media.exists()) else 0
+    # Estimate upper bound for metronome generation (covers both min_dur_sec and container_dur)
+    metro_dur = max(float(min_dur_sec), float(info["container_dur"] or 0.0) if info else 0.0)
+    events = _prepare_clap_events(
+        notes=notes,
+        duration_sec=metro_dur,
+        preset=preset,
+        distinct_side_trigger=distinct_side_trigger,
+        metronome_guide=metronome_guide,
+        base_bpm=base_bpm,
+        offset_ms=offset_ms,
+        custom_sample=custom_sample,
+        sr=sr,
+        clap_offset_ms=clap_offset_ms,
+    )
+
+    chunk_frames = sr * 4  # 4s = 192,000 stereo float32 frames (~1.5 MB)
+    chunk_bytes = chunk_frames * 8
+    min_total_frames = max(1, int(round(max(0.0, float(min_dur_sec)) * sr)))
+    mg = float(music_gain)
+    cg = float(clap_gain)
+
+    dec_proc: Optional[subprocess.Popen] = None
+    if n_audio > 0 and source_media is not None:
+        stream_idx = 0 if n_audio == 1 else _select_best_audio_stream(source_media, n_audio)
+        dec_cmd = [
+            get_ffmpeg(),
+            "-nostdin",
+            "-v", "error",
+            "-i", str(source_media),
+            "-map", f"0:a:{stream_idx}",
+            "-vn",
+            "-af", "aresample=async=1:first_pts=0",
+            "-ac", "2",
+            "-ar", str(sr),
+            "-f", "f32le",
+            "pipe:1",
+        ]
+        dec_proc = subprocess.Popen(dec_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    written_frames = 0
+    try:
+        with wave.open(str(out_wav), "wb") as wf:
+            wf.setnchannels(2)
+            wf.setsampwidth(2)
+            wf.setframerate(sr)
+
+            audio_eof = dec_proc is None
+            while (not audio_eof) or (written_frames < min_total_frames):
+                if not audio_eof and dec_proc is not None and dec_proc.stdout is not None:
+                    raw = _read_exact(dec_proc.stdout, chunk_bytes)
+                    got_frames = len(raw) // 8
+                    if got_frames < chunk_frames:
+                        audio_eof = True
+                    if got_frames > 0:
+                        rem_min = max(0, min_total_frames - written_frames)
+                        out_frames = got_frames if not audio_eof else max(got_frames, min(chunk_frames, rem_min))
+                        mix = np.zeros((out_frames, 2), dtype=np.float32)
+                        if mg != 0.0:
+                            src_arr = np.frombuffer(raw[:got_frames * 8], dtype=np.float32).reshape(got_frames, 2)
+                            np.multiply(src_arr, mg, out=mix[:got_frames])
+                        _render_clap_events_into_chunk(mix, written_frames, events, gain=cg)
+                        wf.writeframes(_limit_and_convert_chunk_int16(mix).tobytes())
+                        written_frames += out_frames
+                        continue
+
+                # Audio EOF reached (or silent/no-audio source); pad remaining frames up to min_total_frames
+                rem = min_total_frames - written_frames
+                if rem <= 0:
+                    break
+                out_frames = min(chunk_frames, rem)
+                mix = np.zeros((out_frames, 2), dtype=np.float32)
+                _render_clap_events_into_chunk(mix, written_frames, events, gain=cg)
+                wf.writeframes(_limit_and_convert_chunk_int16(mix).tobytes())
+                written_frames += out_frames
+    finally:
+        if dec_proc is not None:
+            try:
+                if dec_proc.stdout is not None:
+                    dec_proc.stdout.close()
+                if dec_proc.stderr is not None:
+                    dec_proc.stderr.close()
+                if dec_proc.poll() is None:
+                    dec_proc.terminate()
+                    dec_proc.wait(timeout=3)
+            except Exception:
+                try:
+                    dec_proc.kill()
+                except Exception:
+                    pass
+
+    return float(written_frames) / float(sr)
 
 
 def write_mixed_wav(
@@ -251,23 +585,29 @@ def write_mixed_wav(
     clap_gain: float = 1.10,
     sr: int = SAMPLE_RATE,
 ) -> Path:
-    """Mix original song audio + clap track with soft ceiling limiter and save 16-bit PCM WAV."""
-    n = len(clap_audio)
-    if base_audio is not None and len(base_audio) > 0:
-        n = max(len(base_audio), len(clap_audio))
-        mix = np.zeros((n, 2), dtype=np.float32)
-        mix[:len(base_audio)] += base_audio * float(music_gain)
-        mix[:len(clap_audio)] += clap_audio * float(clap_gain)
-    else:
-        mix = clap_audio * float(clap_gain)
+    """Mix original song audio + clap track in 4s chunks with soft ceiling limiter and save 16-bit PCM WAV."""
+    n_base = len(base_audio) if (base_audio is not None and len(base_audio) > 0) else 0
+    n_clap = len(clap_audio)
+    n_total = max(n_base, n_clap)
+    mg = float(music_gain)
+    cg = float(clap_gain)
+    chunk_frames = sr * 4  # ~1.5 MB per chunk
 
-    # Transparent soft-knee limiter above 0.92 so loud hits never hard-clip
-    abs_m = np.abs(mix)
-    over = abs_m > 0.90
-    if np.any(over):
-        mix = np.where(over, np.sign(mix) * (0.90 + 0.09 * np.tanh((abs_m - 0.90) / 0.15)), mix)
-    pcm16 = np.clip(mix * 32767.0, -32768, 32767).astype(np.int16)
-    wavfile.write(str(out_wav), sr, pcm16)
+    with wave.open(str(out_wav), "wb") as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        for pos in range(0, n_total, chunk_frames):
+            end = min(n_total, pos + chunk_frames)
+            c_len = end - pos
+            mix = np.zeros((c_len, 2), dtype=np.float32)
+            if base_audio is not None and pos < n_base and mg != 0.0:
+                b_len = min(c_len, n_base - pos)
+                mix[:b_len] += base_audio[pos:pos + b_len] * mg
+            if pos < n_clap and cg != 0.0:
+                cl_len = min(c_len, n_clap - pos)
+                mix[:cl_len] += clap_audio[pos:pos + cl_len] * cg
+            wf.writeframes(_limit_and_convert_chunk_int16(mix).tobytes())
     return out_wav
 
 
@@ -289,22 +629,29 @@ def export_overlay_video(
     Mode 1: Overlay sample-accurate clap sounds onto an existing gameplay video
     using `-c:v copy` (lossless original video stream, completes in seconds).
     """
-    base_audio, dur_sec = extract_media_audio_pcm(source_video)
-    clap_audio = synthesize_clap_track(
-        notes=notes,
-        duration_sec=dur_sec,
-        preset=preset,
-        distinct_side_trigger=distinct_side_trigger,
-        metronome_guide=metronome_guide,
-        base_bpm=base_bpm,
-        offset_ms=offset_ms,
-        custom_sample=custom_sample,
-        clap_offset_ms=clap_offset_ms,
-    )
+    info = _probe_media_info(source_video)
+    video_dur = _probe_video_duration_sec(source_video, container_dur=info["container_dur"])
     tmp_wav = out_mp4.with_suffix(".mix_tmp.wav")
     try:
-        write_mixed_wav(tmp_wav, base_audio, clap_audio, music_gain=music_gain, clap_gain=clap_gain)
+        _stream_mix_media_to_wav(
+            out_wav=tmp_wav,
+            source_media=source_video,
+            notes=notes,
+            min_dur_sec=video_dur,
+            preset=preset,
+            distinct_side_trigger=distinct_side_trigger,
+            metronome_guide=metronome_guide,
+            base_bpm=base_bpm,
+            offset_ms=offset_ms,
+            music_gain=music_gain,
+            clap_gain=clap_gain,
+            custom_sample=custom_sample,
+            clap_offset_ms=clap_offset_ms,
+            media_info=info,
+        )
         ffmpeg = get_ffmpeg()
+        # Pad audio infinitely with silence (-af apad) so -shortest always terminates on the exact
+        # end of the video stream (never truncating the video tail when source audio is shorter).
         cmd = [
             ffmpeg, "-y", "-nostdin", "-v", "error",
             "-i", str(source_video),
@@ -312,6 +659,7 @@ def export_overlay_video(
             "-map", "0:v:0",
             "-map", "1:a:0",
             "-c:v", "copy",
+            "-af", "apad",
             "-c:a", "aac", "-b:a", "256k",
             "-shortest",
             str(out_mp4),
@@ -617,50 +965,88 @@ def export_generated_or_sbs_video(
     Mode 2 ('generated') & Mode 3 ('side_by_side'):
     Stream rendered 60fps frames directly into bundled FFmpeg with mixed 48kHz clap audio.
     """
-    base_audio: Optional[np.ndarray] = None
-    cap: Optional[cv2.VideoCapture] = None
+    dec_proc: Optional[subprocess.Popen] = None
 
     max_note_sec = max((float(n.get("end_time_ms", n["time_ms"])) for n in notes), default=4000.0) / 1000.0 + 1.8
+    out_fps = float(max(15.0, min(120.0, float(fps) if math.isfinite(fps) else 60.0)))
 
+    tmp_wav = out_mp4.with_suffix(".render_tmp.wav")
     if source_media is not None and source_media.exists():
-        base_audio, media_dur = extract_media_audio_pcm(source_media)
+        info = _probe_media_info(source_media)
+        video_dur = _probe_video_duration_sec(source_media, container_dur=info["container_dur"]) if info["has_video"] else 0.0
+        est_media_dur = max(video_dur, float(info["container_dur"] or 0.0))
+        min_dur = max(est_media_dur, min(max_note_sec, est_media_dur + 0.5)) if est_media_dur > 0.0 else max(2.5, max_note_sec)
+        audio_dur = _stream_mix_media_to_wav(
+            out_wav=tmp_wav,
+            source_media=source_media,
+            notes=notes,
+            min_dur_sec=min_dur,
+            preset=preset,
+            distinct_side_trigger=distinct_side_trigger,
+            metronome_guide=metronome_guide,
+            base_bpm=base_bpm,
+            offset_ms=offset_ms,
+            music_gain=music_gain,
+            clap_gain=clap_gain,
+            custom_sample=custom_sample,
+            clap_offset_ms=clap_offset_ms,
+            media_info=info,
+        )
+        media_dur = max(audio_dur, video_dur)
         dur_sec = max(media_dur, min(max_note_sec, media_dur + 0.5))
-        if side_by_side:
-            cap = cv2.VideoCapture(str(source_media))
-            src_fps = cap.get(cv2.CAP_PROP_FPS)
-            if src_fps and 15.0 <= src_fps <= 120.0:
-                fps = float(src_fps)
+        if side_by_side and not info["has_video"]:
+            side_by_side = False
     else:
         dur_sec = max(2.5, max_note_sec)
         side_by_side = False
+        _stream_mix_media_to_wav(
+            out_wav=tmp_wav,
+            source_media=None,
+            notes=notes,
+            min_dur_sec=dur_sec,
+            preset=preset,
+            distinct_side_trigger=distinct_side_trigger,
+            metronome_guide=metronome_guide,
+            base_bpm=base_bpm,
+            offset_ms=offset_ms,
+            music_gain=0.0,
+            clap_gain=clap_gain,
+            custom_sample=custom_sample,
+            clap_offset_ms=clap_offset_ms,
+        )
 
     out_h = 720
     chart_w = 560 if side_by_side else 960
     left_w = 720 if side_by_side else 0
     out_w = left_w + chart_w
 
-    clap_audio = synthesize_clap_track(
-        notes=notes,
-        duration_sec=dur_sec,
-        preset=preset,
-        distinct_side_trigger=distinct_side_trigger,
-        metronome_guide=metronome_guide,
-        base_bpm=base_bpm,
-        offset_ms=offset_ms,
-        custom_sample=custom_sample,
-        clap_offset_ms=clap_offset_ms,
-    )
-
-    tmp_wav = out_mp4.with_suffix(".render_tmp.wav")
-    write_mixed_wav(tmp_wav, base_audio, clap_audio, music_gain=music_gain, clap_gain=clap_gain)
-
     ffmpeg = get_ffmpeg()
+    if side_by_side and source_media is not None:
+        # Normalize any source framerate (>120fps, 144fps, VFR, etc.) to exact CFR at out_fps
+        # and letterbox-scale in FFmpeg so the left panel stays 100% locked to chart & audio time.
+        vf = (
+            f"fps=fps={out_fps:.6f}:start_time=0,"
+            f"scale={left_w}:{out_h}:force_original_aspect_ratio=decrease,"
+            f"pad={left_w}:{out_h}:(ow-iw)/2:(oh-ih)/2:color=#0d0b0a"
+        )
+        dec_cmd = [
+            ffmpeg, "-nostdin", "-v", "error",
+            "-i", str(source_media),
+            "-map", "0:v:0",
+            "-an",
+            "-vf", vf,
+            "-pix_fmt", "bgr24",
+            "-f", "rawvideo",
+            "pipe:1",
+        ]
+        dec_proc = subprocess.Popen(dec_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
     cmd = [
         ffmpeg, "-y", "-nostdin", "-v", "error",
         "-f", "rawvideo",
         "-pix_fmt", "bgr24",
         "-s", f"{out_w}x{out_h}",
-        "-r", f"{fps:.4f}",
+        "-r", f"{out_fps:.4f}",
         "-i", "pipe:0",
         "-i", str(tmp_wav),
         "-map", "0:v:0",
@@ -669,31 +1055,28 @@ def export_generated_or_sbs_video(
         "-preset", "veryfast",
         "-crf", "19",
         "-pix_fmt", "yuv420p",
+        "-af", "apad",
         "-c:a", "aac", "-b:a", "256k",
         "-shortest",
         str(out_mp4),
     ]
 
     timing_segs = _build_timing_segments(base_bpm, offset_ms, bpm_changes)
-    total_frames = max(1, int(round(dur_sec * fps)))
+    total_frames = max(1, int(round(dur_sec * out_fps)))
     frame_buf = np.zeros((out_h, out_w, 3), dtype=np.uint8)
+    if side_by_side:
+        frame_buf[:, :left_w] = (10, 11, 13)
+    left_frame_bytes = left_w * out_h * 3
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
 
     try:
         assert proc.stdin is not None
         for f_idx in range(total_frames):
-            t_ms = (float(f_idx) / fps) * 1000.0
-            if side_by_side and cap is not None:
-                ok, vframe = cap.read()
-                if ok and vframe is not None:
-                    vh, vw = vframe.shape[:2]
-                    scale = min(left_w / float(vw), out_h / float(vh))
-                    nw, nh = max(1, int(vw * scale)), max(1, int(vh * scale))
-                    resized = cv2.resize(vframe, (nw, nh), interpolation=cv2.INTER_AREA)
-                    frame_buf[:, :left_w] = (10, 11, 13)
-                    yo = (out_h - nh) // 2
-                    xo = (left_w - nw) // 2
-                    frame_buf[yo:yo + nh, xo:xo + nw] = resized
+            t_ms = (float(f_idx) / out_fps) * 1000.0
+            if side_by_side and dec_proc is not None and dec_proc.stdout is not None:
+                raw_left = _read_exact(dec_proc.stdout, left_frame_bytes)
+                if len(raw_left) == left_frame_bytes:
+                    frame_buf[:, :left_w] = np.frombuffer(raw_left, dtype=np.uint8).reshape(out_h, left_w, 3)
                 cv2.line(frame_buf, (left_w - 1, 0), (left_w - 1, out_h), (46, 50, 58), 1)
 
             draw_analysis_chart_panel(
@@ -720,8 +1103,20 @@ def export_generated_or_sbs_video(
         if rc != 0:
             raise RuntimeError(f"FFmpeg video encode failed: {stderr_out}")
     finally:
-        if cap is not None:
-            cap.release()
+        if dec_proc is not None:
+            try:
+                if dec_proc.stdout is not None:
+                    dec_proc.stdout.close()
+                if dec_proc.stderr is not None:
+                    dec_proc.stderr.close()
+                if dec_proc.poll() is None:
+                    dec_proc.terminate()
+                    dec_proc.wait(timeout=3)
+            except Exception:
+                try:
+                    dec_proc.kill()
+                except Exception:
+                    pass
         if tmp_wav.exists():
             tmp_wav.unlink(missing_ok=True)
 

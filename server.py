@@ -52,11 +52,56 @@ for d in (STATIC_DIR, WORK_DIR, EXPORT_DIR, LIBRARY_DIR):
 
 app = FastAPI(title="Plane Chart Clap & Rhythm Analyzer")
 
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+    return JSONResponse(status_code=500, content={"detail": f"서버 내부 오류: {exc}"})
+
+
 STATE: Dict[str, Any] = {
     "chart_image_path": None,
     "source_media_path": None,
     "custom_clap_path": None,
 }
+
+_WORKSPACE_CLEANUP_PREFIXES = ("source_media_", "generated_plane_", "plane_preview_")
+
+
+def _cleanup_workspace(keep_newest: int = 4) -> int:
+    """Safely prune stale temporary workspace files while preserving active STATE paths and newest N files."""
+    active_paths = set()
+    for val in STATE.values():
+        if val:
+            try:
+                active_paths.add(Path(val).resolve())
+            except OSError:
+                pass
+
+    candidates: List[Path] = []
+    for p in WORK_DIR.iterdir():
+        if not p.is_file() or p.name == ".gitkeep":
+            continue
+        if any(p.name.startswith(pref) for pref in _WORKSPACE_CLEANUP_PREFIXES):
+            candidates.append(p)
+
+    candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    deleted = 0
+    for idx, p in enumerate(candidates):
+        if idx < keep_newest:
+            continue
+        try:
+            if p.resolve() in active_paths:
+                continue
+            p.unlink(missing_ok=True)
+            deleted += 1
+        except OSError:
+            continue
+    return deleted
+
+
+@app.on_event("startup")
+async def _on_startup_cleanup() -> None:
+    _cleanup_workspace(keep_newest=4)
 
 
 @app.get("/")
@@ -96,7 +141,6 @@ async def upload_binary(
             if chunk:
                 f.write(chunk)
 
-    STATE[f"{kind}_path"] = str(dest)
     info: Dict[str, Any] = {
         "ok": True,
         "kind": kind,
@@ -105,33 +149,75 @@ async def upload_binary(
     }
 
     if kind == "chart_image":
-        buf = np.fromfile(str(dest), dtype=np.uint8)
-        img = cv2.imdecode(buf, cv2.IMREAD_COLOR)
+        try:
+            buf = np.fromfile(str(dest), dtype=np.uint8)
+            img = cv2.imdecode(buf, cv2.IMREAD_COLOR)
+        except Exception as exc:
+            dest.unlink(missing_ok=True)
+            raise HTTPException(status_code=400, detail=f"이미지 파일을 읽을 수 없습니다: {exc}") from exc
         if img is None:
+            dest.unlink(missing_ok=True)
             raise HTTPException(status_code=400, detail="이미지 파일을 디코딩할 수 없습니다.")
+        STATE["chart_image_path"] = str(dest)
         info["width"] = int(img.shape[1])
         info["height"] = int(img.shape[0])
     elif kind == "source_media":
-        is_vid = safe_ext in (".mp4", ".webm", ".mkv", ".mov", ".avi")
+        is_vid = safe_ext in (".mp4", ".webm", ".mkv", ".mov", ".avi", ".flv", ".ts", ".m4v")
         info["is_video"] = is_vid
-        if is_vid:
-            probe = await asyncio.to_thread(auto_detect_gear_roi, dest, "4B")
-            info.update(probe)
-        else:
-            _, dur = extract_media_audio_pcm(dest)
-            info["duration_sec"] = round(dur, 3)
+        try:
+            if is_vid:
+                probe = await asyncio.to_thread(auto_detect_gear_roi, dest, "4B")
+                info.update(probe)
+            else:
+                _, dur = await asyncio.to_thread(extract_media_audio_pcm, dest)
+                info["duration_sec"] = round(dur, 3)
+        except HTTPException:
+            dest.unlink(missing_ok=True)
+            raise
+        except Exception as exc:
+            dest.unlink(missing_ok=True)
+            raise HTTPException(
+                status_code=400,
+                detail=f"영상/오디오 파일을 열거나 분석할 수 없습니다: {exc}",
+            ) from exc
+        STATE["source_media_path"] = str(dest)
+    elif kind == "custom_clap":
+        try:
+            await asyncio.to_thread(load_custom_wav_sample, dest, SAMPLE_RATE)
+        except Exception as exc:
+            dest.unlink(missing_ok=True)
+            raise HTTPException(status_code=400, detail=f"클랩 WAV 파일을 읽을 수 없습니다: {exc}") from exc
+        STATE["custom_clap_path"] = str(dest)
 
+    _cleanup_workspace(keep_newest=4)
     return JSONResponse(info)
+
+
+@app.delete("/api/source_media")
+async def api_clear_source_media() -> JSONResponse:
+    """Clear active source media path so closed videos never leak audio into subsequent exports."""
+    STATE["source_media_path"] = None
+    return JSONResponse({"ok": True})
 
 
 @app.post("/api/video/probe")
 async def api_video_probe(request: Request) -> JSONResponse:
-    body = await request.json()
+    try:
+        body = await request.json()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"잘못된 요청 형식입니다: {exc}") from exc
     vid_path_str = STATE.get("source_media_path")
     if not vid_path_str or not Path(vid_path_str).exists():
         raise HTTPException(status_code=400, detail="먼저 플레이 영상을 불러와 주세요.")
     mode = str(body.get("mode", "4B")).upper()
-    probe = await asyncio.to_thread(auto_detect_gear_roi, Path(vid_path_str), mode)
+    if mode not in ("4B", "5B", "6B", "8B"):
+        raise HTTPException(status_code=400, detail=f"지원하지 않는 키 모드입니다: {mode}")
+    try:
+        probe = await asyncio.to_thread(auto_detect_gear_roi, Path(vid_path_str), mode)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"영상 기어 탐지 실패: {exc}") from exc
     return JSONResponse({"ok": True, **probe})
 
 
@@ -260,6 +346,7 @@ async def api_import_youtube(request: Request) -> JSONResponse:
 
     dest: Path = res["dest"]
     STATE["source_media_path"] = str(dest)
+    _cleanup_workspace(keep_newest=4)
     return JSONResponse({
         **res["probe"],
         "ok": True,
@@ -275,38 +362,55 @@ async def api_import_youtube(request: Request) -> JSONResponse:
 
 @app.post("/api/video/extract")
 async def api_video_extract(request: Request) -> JSONResponse:
-    body = await request.json()
+    try:
+        body = await request.json()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"잘못된 요청 형식입니다: {exc}") from exc
     vid_path_str = STATE.get("source_media_path")
     if not vid_path_str or not Path(vid_path_str).exists():
         raise HTTPException(status_code=400, detail="먼저 플레이 영상을 불러와 주세요.")
 
-    mode = str(body.get("mode", "4B")).upper()
-    roi = body.get("roi")
-    raw_bpm = body.get("base_bpm")
-    user_bpm = float(raw_bpm) if raw_bpm not in (None, "", 0, "auto") else None
-    detect_side = bool(body.get("detect_side", True))
-    detect_trigger = bool(body.get("detect_trigger", True))
-    quantize_to_bpm = bool(body.get("quantize_to_bpm", True))
-    max_subdiv = int(body.get("max_subdivision", 64))
+    try:
+        mode = str(body.get("mode", "4B")).upper()
+        if mode not in ("4B", "5B", "6B", "8B"):
+            raise ValueError(f"지원하지 않는 키 모드입니다: {mode}")
+        roi = body.get("roi")
+        if roi is not None and not isinstance(roi, dict):
+            raise ValueError("ROI 형식이 올바르지 않습니다.")
+        raw_bpm = body.get("base_bpm")
+        user_bpm = float(raw_bpm) if raw_bpm not in (None, "", 0, "auto") else None
+        detect_side = bool(body.get("detect_side", True))
+        detect_trigger = bool(body.get("detect_trigger", True))
+        quantize_to_bpm = bool(body.get("quantize_to_bpm", True))
+        max_subdiv = int(body.get("max_subdivision", 64))
 
-    raw_start = body.get("start_sec")
-    raw_end = body.get("end_sec")
-    start_sec = float(raw_start) if raw_start not in (None, "", "auto") else None
-    end_sec = float(raw_end) if raw_end not in (None, "", "auto") else None
+        raw_start = body.get("start_sec")
+        raw_end = body.get("end_sec")
+        start_sec = float(raw_start) if raw_start not in (None, "", "auto") else None
+        end_sec = float(raw_end) if raw_end not in (None, "", "auto") else None
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(status_code=400, detail=f"추출 파라미터 오류: {exc}") from exc
 
-    parsed = await asyncio.to_thread(
-        extract_chart_from_video,
-        Path(vid_path_str),
-        mode=mode,
-        roi=roi,
-        base_bpm=user_bpm,
-        detect_side=detect_side,
-        detect_trigger=detect_trigger,
-        max_subdivision=max_subdiv,
-        quantize_to_bpm=quantize_to_bpm,
-        start_sec=start_sec,
-        end_sec=end_sec,
-    )
+    try:
+        parsed = await asyncio.to_thread(
+            extract_chart_from_video,
+            Path(vid_path_str),
+            mode=mode,
+            roi=roi,
+            base_bpm=user_bpm,
+            detect_side=detect_side,
+            detect_trigger=detect_trigger,
+            max_subdivision=max_subdiv,
+            quantize_to_bpm=quantize_to_bpm,
+            start_sec=start_sec,
+            end_sec=end_sec,
+        )
+    except HTTPException:
+        raise
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"채보 추출 입력 오류: {exc}") from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"영상 채보 추출 실패: {exc}") from exc
 
     # Immediately render a crisp flat plane-chart PNG of the extracted chart so the user
     # can inspect it right inside the `평면 채보` tab with live playhead tracking & download!
@@ -314,16 +418,19 @@ async def api_video_extract(request: Request) -> JSONResponse:
     if parsed.get("notes"):
         plane_name = f"generated_plane_{mode}_{int(time.time() * 1000)}.png"
         plane_path = WORK_DIR / plane_name
-        cols_meta = await asyncio.to_thread(
-            render_extracted_plane_chart_png,
-            parsed,
-            plane_path,
-            4,
-            str(body.get("color_mode", "djmax")),
-        )
-        parsed["columns"] = cols_meta
-        STATE["chart_image_path"] = str(plane_path)
-        plane_png_url = f"/workspace/{plane_name}"
+        try:
+            cols_meta = await asyncio.to_thread(
+                render_extracted_plane_chart_png,
+                parsed,
+                plane_path,
+                4,
+                str(body.get("color_mode", "djmax")),
+            )
+            parsed["columns"] = cols_meta
+            STATE["chart_image_path"] = str(plane_path)
+            plane_png_url = f"/workspace/{plane_name}"
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"평면 채보 이미지 생성 실패: {exc}") from exc
 
     return JSONResponse({"ok": True, "parsed": parsed, "plane_chart_url": plane_png_url})
 
@@ -512,8 +619,9 @@ async def api_export_video(request: Request) -> JSONResponse:
 
     custom_sample = None
     if preset == "custom" and STATE.get("custom_clap_path") and Path(STATE["custom_clap_path"]).exists():
-        custom_sample = load_custom_wav_sample(Path(STATE["custom_clap_path"]), sr=SAMPLE_RATE)
+        custom_sample = await asyncio.to_thread(load_custom_wav_sample, Path(STATE["custom_clap_path"]), SAMPLE_RATE)
 
+    include_source_audio = bool(body.get("include_source_audio", True))
     src_media = Path(STATE["source_media_path"]) if STATE.get("source_media_path") else None
     if src_media is not None and not src_media.exists():
         src_media = None
@@ -525,95 +633,113 @@ async def api_export_video(request: Request) -> JSONResponse:
     has_mode_tag = bool(safe_title and (f"_{mode}" in safe_title.upper() or f" {mode}" in safe_title.upper()))
     title_base = safe_title if has_mode_tag else (f"{safe_title}_{mode}" if safe_title else "")
 
-    if export_type == "overlay":
-        if src_media is None:
-            raise HTTPException(status_code=400, detail="기존 영상 합성 모드를 쓰려면 먼저 플레이 영상을 불러와 주세요.")
-        fname = f"{title_base}_overlay.mp4" if title_base else f"chart_overlay_{mode}_{stamp}.mp4"
-        out_file = EXPORT_DIR / fname
-        export_overlay_video(
-            source_video=src_media,
-            out_mp4=out_file,
-            notes=notes,
-            base_bpm=base_bpm,
-            offset_ms=offset_ms,
-            preset=preset,
-            distinct_side_trigger=distinct_side,
-            metronome_guide=metronome,
-            music_gain=music_gain,
-            clap_gain=clap_gain,
-            custom_sample=custom_sample,
-            clap_offset_ms=clap_offset_ms,
-        )
-    elif export_type == "side_by_side":
-        if src_media is None:
-            raise HTTPException(status_code=400, detail="2분할 비교 영상을 만들려면 먼저 플레이 영상을 불러와 주세요.")
-        fname = f"{title_base}_compare.mp4" if title_base else f"chart_compare_{mode}_{stamp}.mp4"
-        out_file = EXPORT_DIR / fname
-        export_generated_or_sbs_video(
-            out_mp4=out_file,
-            notes=notes,
-            mode=mode,
-            base_bpm=base_bpm,
-            offset_ms=offset_ms,
-            source_media=src_media,
-            side_by_side=True,
-            scroll_speed=scroll_speed,
-            scroll_mode=scroll_mode,
-            color_mode=color_mode,
-            preset=preset,
-            distinct_side_trigger=distinct_side,
-            metronome_guide=metronome,
-            music_gain=music_gain,
-            clap_gain=clap_gain,
-            custom_sample=custom_sample,
-            bpm_changes=bpm_changes,
-            show_soflan=show_soflan,
-            clap_offset_ms=clap_offset_ms,
-        )
-    elif export_type == "wav_only":
-        fname = f"{title_base}.wav" if title_base else f"clap_{mode}_{stamp}.wav"
-        out_file = EXPORT_DIR / fname
-        base_audio = None
-        if src_media is not None:
-            base_audio, dur_sec = extract_media_audio_pcm(src_media)
+    try:
+        if export_type == "overlay":
+            if src_media is None:
+                raise HTTPException(status_code=400, detail="기존 영상 합성 모드를 쓰려면 먼저 플레이 영상을 불러와 주세요.")
+            fname = f"{title_base}_overlay.mp4" if title_base else f"chart_overlay_{mode}_{stamp}.mp4"
+            out_file = EXPORT_DIR / fname
+            await asyncio.to_thread(
+                export_overlay_video,
+                source_video=src_media,
+                out_mp4=out_file,
+                notes=notes,
+                base_bpm=base_bpm,
+                offset_ms=offset_ms,
+                preset=preset,
+                distinct_side_trigger=distinct_side,
+                metronome_guide=metronome,
+                music_gain=music_gain,
+                clap_gain=clap_gain,
+                custom_sample=custom_sample,
+                clap_offset_ms=clap_offset_ms,
+            )
+        elif export_type == "side_by_side":
+            if src_media is None:
+                raise HTTPException(status_code=400, detail="2분할 비교 영상을 만들려면 먼저 플레이 영상을 불러와 주세요.")
+            fname = f"{title_base}_compare.mp4" if title_base else f"chart_compare_{mode}_{stamp}.mp4"
+            out_file = EXPORT_DIR / fname
+            await asyncio.to_thread(
+                export_generated_or_sbs_video,
+                out_mp4=out_file,
+                notes=notes,
+                mode=mode,
+                base_bpm=base_bpm,
+                offset_ms=offset_ms,
+                source_media=src_media,
+                side_by_side=True,
+                scroll_speed=scroll_speed,
+                scroll_mode=scroll_mode,
+                color_mode=color_mode,
+                preset=preset,
+                distinct_side_trigger=distinct_side,
+                metronome_guide=metronome,
+                music_gain=music_gain,
+                clap_gain=clap_gain,
+                custom_sample=custom_sample,
+                bpm_changes=bpm_changes,
+                show_soflan=show_soflan,
+                clap_offset_ms=clap_offset_ms,
+            )
+        elif export_type == "wav_only":
+            fname = f"{title_base}.wav" if title_base else f"clap_{mode}_{stamp}.wav"
+            out_file = EXPORT_DIR / fname
+            base_audio = None
+            eff_src = src_media if include_source_audio else None
+            if eff_src is not None:
+                base_audio, dur_sec = await asyncio.to_thread(extract_media_audio_pcm, eff_src)
+            else:
+                dur_sec = max((float(n.get("end_time_ms", n["time_ms"])) for n in notes), default=4000.0) / 1000.0 + 1.5
+            clap_audio = await asyncio.to_thread(
+                synthesize_clap_track,
+                notes=notes,
+                duration_sec=dur_sec,
+                preset=preset,
+                distinct_side_trigger=distinct_side,
+                metronome_guide=metronome,
+                base_bpm=base_bpm,
+                offset_ms=offset_ms,
+                custom_sample=custom_sample,
+                clap_offset_ms=clap_offset_ms,
+            )
+            await asyncio.to_thread(
+                write_mixed_wav,
+                out_file,
+                base_audio,
+                clap_audio,
+                music_gain=music_gain if music_gain > 0 else 0.0,
+                clap_gain=clap_gain,
+            )
         else:
-            dur_sec = max((float(n.get("end_time_ms", n["time_ms"])) for n in notes), default=4000.0) / 1000.0 + 1.5
-        clap_audio = synthesize_clap_track(
-            notes=notes,
-            duration_sec=dur_sec,
-            preset=preset,
-            distinct_side_trigger=distinct_side,
-            metronome_guide=metronome,
-            base_bpm=base_bpm,
-            offset_ms=offset_ms,
-            custom_sample=custom_sample,
-            clap_offset_ms=clap_offset_ms,
-        )
-        write_mixed_wav(out_file, base_audio, clap_audio, music_gain=music_gain if music_gain > 0 else 0.0, clap_gain=clap_gain)
-    else:
-        fname = f"{title_base}.mp4" if title_base else f"chart_{mode}_{stamp}.mp4"
-        out_file = EXPORT_DIR / fname
-        export_generated_or_sbs_video(
-            out_mp4=out_file,
-            notes=notes,
-            mode=mode,
-            base_bpm=base_bpm,
-            offset_ms=offset_ms,
-            source_media=src_media,
-            side_by_side=False,
-            scroll_speed=scroll_speed,
-            scroll_mode=scroll_mode,
-            color_mode=color_mode,
-            preset=preset,
-            distinct_side_trigger=distinct_side,
-            metronome_guide=metronome,
-            music_gain=music_gain,
-            clap_gain=clap_gain,
-            custom_sample=custom_sample,
-            bpm_changes=bpm_changes,
-            show_soflan=show_soflan,
-            clap_offset_ms=clap_offset_ms,
-        )
+            fname = f"{title_base}.mp4" if title_base else f"chart_{mode}_{stamp}.mp4"
+            out_file = EXPORT_DIR / fname
+            eff_src = src_media if include_source_audio else None
+            await asyncio.to_thread(
+                export_generated_or_sbs_video,
+                out_mp4=out_file,
+                notes=notes,
+                mode=mode,
+                base_bpm=base_bpm,
+                offset_ms=offset_ms,
+                source_media=eff_src,
+                side_by_side=False,
+                scroll_speed=scroll_speed,
+                scroll_mode=scroll_mode,
+                color_mode=color_mode,
+                preset=preset,
+                distinct_side_trigger=distinct_side,
+                metronome_guide=metronome,
+                music_gain=music_gain,
+                clap_gain=clap_gain,
+                custom_sample=custom_sample,
+                bpm_changes=bpm_changes,
+                show_soflan=show_soflan,
+                clap_offset_ms=clap_offset_ms,
+            )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"내보내기 실패: {exc}") from exc
 
     elapsed = round(time.perf_counter() - t0, 2)
     size_mb = round(out_file.stat().st_size / (1024.0 * 1024.0), 2)
@@ -727,6 +853,13 @@ async def api_library_save(request: Request) -> JSONResponse:
                 except OSError:
                     shutil.copy2(str(src_p), str(dest_vid))
             video_file = dest_vid.name
+            if prev_video_file and prev_video_file != video_file:
+                old_vid = LIBRARY_DIR / prev_video_file
+                if old_vid.exists():
+                    try:
+                        old_vid.unlink(missing_ok=True)
+                    except OSError:
+                        pass
         except Exception:
             video_file = prev_video_file if (prev_video_file and (LIBRARY_DIR / prev_video_file).exists()) else None
     elif prev_video_file and (LIBRARY_DIR / prev_video_file).exists():

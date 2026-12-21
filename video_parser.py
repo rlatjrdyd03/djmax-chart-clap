@@ -16,6 +16,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 import math
+import re
 import subprocess
 
 import cv2
@@ -76,22 +77,198 @@ def _find_runs_1d_subpixel(
     return out
 
 
+def _snap_nominal_fps(raw_fps: float) -> Tuple[float, str]:
+    """Snap a probed frame rate to its exact nominal CFR value & FFmpeg `-r` string."""
+    if not math.isfinite(raw_fps) or raw_fps <= 1.0 or raw_fps > 1000.0:
+        return 60.0, "60"
+    ntsc_table = (
+        (24000.0 / 1001.0, "24000/1001"),
+        (30000.0 / 1001.0, "30000/1001"),
+        (60000.0 / 1001.0, "60000/1001"),
+        (120000.0 / 1001.0, "120000/1001"),
+    )
+    for val, s in ntsc_table:
+        if abs(raw_fps - val) <= 0.025:
+            return val, s
+    for std in (24, 25, 30, 48, 50, 60, 75, 90, 100, 120, 144, 165, 240):
+        if abs(raw_fps - float(std)) <= 0.05:
+            return float(std), str(std)
+    return round(raw_fps, 4), f"{raw_fps:.4f}"
+
+
+def _probe_video_ffmpeg(video_path: Path) -> Dict[str, Any]:
+    """Fast header probe via bundled FFmpeg stderr (parses resolution, duration, avg fps, nominal tbr)."""
+    out: Dict[str, Any] = {
+        "width": 0,
+        "height": 0,
+        "duration_sec": 0.0,
+        "avg_fps": 0.0,
+        "tbr_fps": 0.0,
+    }
+    try:
+        ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+        p = subprocess.run(
+            [ffmpeg, "-hide_banner", "-i", str(video_path)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="ignore",
+            timeout=15,
+        )
+        err = p.stderr or ""
+        m_dur = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", err)
+        if m_dur:
+            out["duration_sec"] = (
+                int(m_dur.group(1)) * 3600.0
+                + int(m_dur.group(2)) * 60.0
+                + float(m_dur.group(3))
+            )
+        for line in err.splitlines():
+            if "Video:" in line:
+                m_res = re.search(r",\s*(\d{2,5})x(\d{2,5})(?:\s*\[|,|\s|$)", line)
+                if m_res:
+                    out["width"] = int(m_res.group(1))
+                    out["height"] = int(m_res.group(2))
+                m_fps = re.search(r",\s*([\d.]+)\s+fps\b", line)
+                if m_fps:
+                    out["avg_fps"] = float(m_fps.group(1))
+                m_tbr = re.search(r",\s*([\d.]+)(k?)\s+tbr\b", line)
+                if m_tbr:
+                    tbr_val = float(m_tbr.group(1)) * (1000.0 if m_tbr.group(2) == "k" else 1.0)
+                    if 5.0 <= tbr_val <= 300.0:
+                        out["tbr_fps"] = tbr_val
+                break
+    except Exception:
+        pass
+    return out
+
+
+def _count_frames_fast_ffmpeg(video_path: Path) -> Tuple[int, float]:
+    """Stream-copy packet count via FFmpeg (no pixel decode) for duration-less MKV / crash-truncated files."""
+    try:
+        ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+        p = subprocess.run(
+            [ffmpeg, "-v", "info", "-i", str(video_path), "-map", "0:v:0", "-c", "copy", "-f", "null", "-"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="ignore",
+            timeout=30,
+        )
+        err = p.stderr or ""
+        frames = 0
+        dur = 0.0
+        for m_f in re.finditer(r"frame=\s*(\d+)", err):
+            frames = int(m_f.group(1))
+        for m_t in re.finditer(r"time=(\d+):(\d+):(\d+(?:\.\d+)?)", err):
+            dur = int(m_t.group(1)) * 3600.0 + int(m_t.group(2)) * 60.0 + float(m_t.group(3))
+        return frames, dur
+    except Exception:
+        return 0, 0.0
+
+
+def _sample_frames_ffmpeg(
+    video_path: Path,
+    sw: int,
+    sh: int,
+    dur_sec: float,
+    target_n: int = 36,
+) -> List[np.ndarray]:
+    """Sequential single-pass frame sampler via FFmpeg (works even on cue-less/duration-less MKVs)."""
+    samples: List[np.ndarray] = []
+    try:
+        ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+        sample_fps = (float(target_n + 8) / max(2.0, dur_sec)) if dur_sec > 2.0 else 0.8
+        sample_fps = max(0.20, min(6.0, sample_fps))
+        cmd = [
+            ffmpeg, "-v", "error", "-i", str(video_path),
+            "-vf", f"fps={sample_fps:.4f},scale={sw}:{sh}:flags=area",
+            "-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1",
+        ]
+        frame_bytes = sw * sh * 3
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=frame_bytes * 4)
+        assert proc.stdout is not None
+        try:
+            while len(samples) < 56:
+                raw = proc.stdout.read(frame_bytes)
+                if len(raw) < frame_bytes:
+                    break
+                samples.append(np.frombuffer(raw, dtype=np.uint8).reshape(sh, sw, 3).copy())
+        finally:
+            proc.stdout.close()
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+            proc.wait(timeout=5)
+        if len(samples) >= 12:
+            a = max(0, int(len(samples) * 0.14))
+            b = min(len(samples), max(a + 12, int(len(samples) * 0.86)))
+            samples = samples[a:b]
+    except Exception:
+        pass
+    return samples
+
+
 def _get_video_info(video_path: Path) -> Dict[str, Any]:
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
         raise ValueError(f"영상 파일을 열 수 없습니다: {video_path}")
     w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-    fps = float(cap.get(cv2.CAP_PROP_FPS)) or 60.0
-    n_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    cv_fps = float(cap.get(cv2.CAP_PROP_FPS))
+    raw_n = cap.get(cv2.CAP_PROP_FRAME_COUNT)
     cap.release()
+
+    raw_n_ok = bool(math.isfinite(raw_n) and 0 < raw_n < 10**8)
+    n_frames = int(raw_n) if raw_n_ok else 0
+    if not math.isfinite(cv_fps) or cv_fps <= 1.0 or cv_fps > 1000.0:
+        cv_fps = 0.0
+
+    ff = _probe_video_ffmpeg(video_path)
+    if w <= 0 and ff["width"] > 0:
+        w = int(ff["width"])
+    if h <= 0 and ff["height"] > 0:
+        h = int(ff["height"])
+
+    # Prefer nominal stream rate (tbr) over VFR avg_frame_rate so dropped-frame MP4s don't time-scale
+    if ff["tbr_fps"] > 0.0:
+        fps, _ = _snap_nominal_fps(ff["tbr_fps"])
+    elif ff["avg_fps"] > 0.0:
+        fps, _ = _snap_nominal_fps(ff["avg_fps"])
+    elif cv_fps > 0.0:
+        fps, _ = _snap_nominal_fps(cv_fps)
+    else:
+        fps = 60.0
+
     dur = (n_frames / fps) if (fps > 0 and n_frames > 0) else 0.0
+    if (n_frames <= 0 or dur <= 0.0) and ff["duration_sec"] > 0.0:
+        dur = float(ff["duration_sec"])
+        if n_frames <= 0:
+            n_frames = int(round(dur * fps))
+    if n_frames <= 0 or dur <= 0.0:
+        ff_n, ff_d = _count_frames_fast_ffmpeg(video_path)
+        if ff_n > 0:
+            n_frames = ff_n
+        if ff_d > 0.0:
+            dur = ff_d
+        elif n_frames > 0 and fps > 0:
+            dur = n_frames / fps
+
+    is_vfr = bool(
+        ff["avg_fps"] > 0.0
+        and fps > 0.0
+        and (abs(ff["avg_fps"] - fps) / fps) >= 0.0015
+    )
+
     return {
         "width": w,
         "height": h,
         "fps": round(fps, 3),
         "frame_count": n_frames,
         "duration_sec": round(dur, 3),
+        "seekable": raw_n_ok,
+        "is_vfr": is_vfr,
     }
 
 
@@ -105,7 +282,7 @@ def auto_detect_gear_roi(video_path: Path, mode: str = "4B") -> Dict[str, Any]:
     """
     info = _get_video_info(video_path)
     w, h, n = info["width"], info["height"], info["frame_count"]
-    if w < 160 or h < 120 or n < 10:
+    if w < 160 or h < 120:
         return {
             **info,
             "roi": {
@@ -117,19 +294,33 @@ def auto_detect_gear_roi(video_path: Path, mode: str = "4B") -> Dict[str, Any]:
             "auto_detected": False,
         }
 
-    cap = cv2.VideoCapture(str(video_path))
-    idxs = np.linspace(int(n * 0.14), int(n * 0.86), 24, dtype=int)
-    samples: List[np.ndarray] = []
     # Normalize primarily by screen HEIGHT (target sh ~ 540, capped at sw <= 1920)
     # so 16:9, 16:10, 4:3, 21:9, and 32:9 super-ultrawide all preserve crisp gear geometry!
     ds = max(1.0, h / 540.0, w / 1920.0)
     sw, sh = max(160, int(round(w / ds))), max(120, int(round(h / ds)))
-    for fi in idxs:
-        cap.set(cv2.CAP_PROP_POS_FRAMES, int(fi))
-        ok, fr = cap.read()
-        if ok and fr is not None:
-            samples.append(cv2.resize(fr, (sw, sh), interpolation=cv2.INTER_AREA))
-    cap.release()
+    samples: List[np.ndarray] = []
+    # Only use cv2 random seeking when the container has a valid frame index; cue-less/duration-less MKVs
+    # decode corrupted P-frames on random seek, so sample them sequentially via FFmpeg instead.
+    if n >= 10 and info.get("seekable", True):
+        cap = cv2.VideoCapture(str(video_path))
+        idxs = np.linspace(int(n * 0.14), int(n * 0.86), 24, dtype=int)
+        for fi in idxs:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, int(fi))
+            ok, fr = cap.read()
+            if ok and fr is not None:
+                samples.append(cv2.resize(fr, (sw, sh), interpolation=cv2.INTER_AREA))
+        cap.release()
+
+    # Fallback to sequential FFmpeg sampling if seeking failed or returned identical frames (cue-less/duration-less MKV)
+    seek_stuck = False
+    if len(samples) >= 5:
+        diffs_chk = [float(np.mean(np.abs(samples[i].astype(np.int16) - samples[0].astype(np.int16)))) for i in range(1, min(len(samples), 8))]
+        if max(diffs_chk) < 0.5:
+            seek_stuck = True
+    if len(samples) < 8 or seek_stuck:
+        ff_samps = _sample_frames_ffmpeg(video_path, sw, sh, float(info.get("duration_sec") or 0.0), target_n=36)
+        if len(ff_samps) >= 5:
+            samples = ff_samps
 
     if len(samples) < 5:
         return {
@@ -291,7 +482,23 @@ def auto_detect_gear_roi(video_path: Path, mode: str = "4B") -> Dict[str, Any]:
         kern = np.ones(k_j, dtype=np.float32) / float(k_j)
         local_avg = np.convolve(np.pad(row_luma, (pad_j, pad_j), mode="edge"), kern, mode="valid")
         score_j = (row_luma - local_avg) + 0.35 * row_luma - 0.85 * row_std
-        sy_judge = j_lo + int(np.argmax(score_j))
+        pk_i = int(np.argmax(score_j))
+        pk_v = float(score_j[pk_i])
+        # Twin-border judgment-bar stabilization: DJMAX judgment bars often have bright top+bottom borders
+        # (~5 rows apart at sh=540); crf34/rescaling can flip raw argmax by +10px onto the bottom border.
+        # Walking to the top border of the contiguous peak ridge (score >= 0.45 * peak) locks onto the
+        # exact same upper judgment edge across clean, crf34, and padded captures (<1px drift).
+        if pk_v > 0.0:
+            rad_j = max(6, int(round(sh * 0.015)))
+            thr_j = pk_v * 0.45
+            a_j = pk_i
+            while a_j > max(0, pk_i - rad_j) and float(score_j[a_j - 1]) >= thr_j:
+                a_j -= 1
+            # If the ridge spans multiple rows (twin-border bar), lock onto its top border peak in [a_j .. a_j+2]
+            top_hi = min(len(score_j), a_j + 3)
+            sy_judge = float(j_lo + a_j + int(np.argmax(score_j[a_j:top_hi])))
+        else:
+            sy_judge = float(j_lo + pk_i)
 
     # Convert back to full pixel coordinates (sy0 slightly below top gear border)
     x0 = max(0, int(round(sx0 * ds)) - 2)
@@ -770,7 +977,17 @@ def extract_chart_from_video(
     else:
         info = _get_video_info(video_path)
 
-    w_vid, h_vid, fps = info["width"], info["height"], float(info["fps"])
+    w_vid, h_vid = info["width"], info["height"]
+    src_fps = float(info["fps"]) if info.get("fps") else 60.0
+    # Normalize high-fps OBS recordings (e.g. 120/144fps capture of a 60Hz game) to exact 60fps CFR
+    # and pin ALL streams (including VFR MP4s & NTSC 59.94) to strict CFR via `-vf fps=<fps>`.
+    if src_fps > 65.0:
+        if abs(src_fps - (120000.0 / 1001.0)) <= 0.04:
+            fps, pipe_fps_str = 60000.0 / 1001.0, "60000/1001"
+        else:
+            fps, pipe_fps_str = 60.0, "60"
+    else:
+        fps, pipe_fps_str = _snap_nominal_fps(src_fps)
     x0 = max(0, min(w_vid - 40, int(round(float(roi["x0"])))))
     x1 = max(x0 + 40, min(w_vid, int(round(float(roi["x1"])))))
     y0 = max(0, min(h_vid - 80, int(round(float(roi["y0"])))))
@@ -823,11 +1040,17 @@ def extract_chart_from_video(
         gap_slices.append(("C3L", c3l_a, min(cw_ds, c3l_b)))
         gap_slices.append(("C3R", c3r_a, min(cw_ds, c3r_b)))
 
-    # Stream cropped & scaled frames directly from bundled FFmpeg
+    # Stream cropped & scaled frames directly from bundled FFmpeg.
+    # Insert `fps={pipe_fps_str},` ONLY when normalizing high-fps (>65fps) or VFR (skipped/dropped frames)
+    # so clean CFR streams (e.g. 1k-tbn VP9/MP4) decode 1:1 with zero PTS-boundary resampling jitter.
     ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+    need_cfr_filter = (src_fps > 65.0) or bool(info.get("is_vfr", False))
+    vf_chain = f"crop={cw}:{ch}:{x0}:{y0},scale={cw_ds}:{ch_ds}:flags=area"
+    if need_cfr_filter:
+        vf_chain = f"fps={pipe_fps_str}," + vf_chain
     cmd = [
         ffmpeg, "-v", "error", "-i", str(video_path),
-        "-vf", f"crop={cw}:{ch}:{x0}:{y0},scale={cw_ds}:{ch_ds}:flags=area",
+        "-vf", vf_chain,
         "-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1",
     ]
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=cw_ds * ch_ds * 3 * 4)
@@ -869,19 +1092,32 @@ def extract_chart_from_video(
     if len(unique_ts) < 8:
         unique_ts = np.arange(T)
 
-    # 2. Temporal median background subtraction per lane + Automatic Gameplay Window (Intro/Outro Trim!)
-    bg_slice_idx = unique_ts[int(len(unique_ts) * 0.10) : max(1, int(len(unique_ts) * 0.80)) : max(1, len(unique_ts) // 80)]
-    if len(bg_slice_idx) < 5:
-        bg_slice_idx = unique_ts[:: max(1, len(unique_ts) // 30)]
+    # 2. Two-pass outlier-robust temporal median background subtraction + Automatic Gameplay Window (Intro/Outro Trim!)
+    bg_cand_idx = unique_ts[int(len(unique_ts) * 0.10) : max(1, int(len(unique_ts) * 0.80)) : max(1, len(unique_ts) // 80)]
+    if len(bg_cand_idx) < 5:
+        bg_cand_idx = unique_ts[:: max(1, len(unique_ts) // 30)]
+
+    # Measure gameplay vs loading/result strictly on the upper 65% of the highway
+    # so active-play MAX 100% text / circular hit explosions near y_judge never false-trim real gameplay!
+    y_trim_hi = max(40, int(round(Y * 0.65)))
+    # Pass 1: exclude non-gameplay (lobby/menu/loading) outlier frames before computing initial lane_bgs
+    bg_slice_idx = bg_cand_idx
+    if len(bg_cand_idx) >= 12:
+        samp_diff = np.zeros(len(bg_cand_idx), dtype=np.float32)
+        for k in lane_keys:
+            sub_u = lanes_arr[k][bg_cand_idx, :y_trim_hi, :]
+            bg0_u = np.median(sub_u, axis=0)
+            d0 = np.max(np.abs(sub_u - bg0_u[None, :, :]), axis=2)
+            samp_diff += (d0 > 45.0).mean(axis=1) / float(main_count)
+        inliers = bg_cand_idx[samp_diff < 0.55]
+        if len(inliers) >= 8 and len(inliers) < len(bg_cand_idx):
+            bg_slice_idx = inliers
 
     lane_bgs: Dict[str, np.ndarray] = {}
     frac_diff_all = np.zeros(T, dtype=np.float32)
     near_bg_all = np.zeros(T, dtype=np.float32)
     dark_diff_all = np.zeros(T, dtype=np.float32)
     note_wall_frac = np.zeros(T, dtype=np.float32)
-    # Measure gameplay vs loading/result strictly on the upper 65% of the highway
-    # so active-play MAX 100% text / circular hit explosions near y_judge never false-trim real gameplay!
-    y_trim_hi = max(40, int(round(Y * 0.65)))
     for k in lane_keys:
         arr = lanes_arr[k]
         bg = np.median(arr[bg_slice_idx], axis=0)
@@ -914,15 +1150,24 @@ def extract_chart_from_video(
     dark_high = (dark_diff_all > 0.25).astype(np.float32)
     sust_dark = np.convolve(dark_high, np.ones(sust_win, dtype=np.float32) / float(sust_win), mode="same") > 0.70
     is_gameplay = ((~sust_dark) & (~sust_high) & (~sust_low_bg)) | (note_wall_frac >= 0.40)
-    # Bridge brief <= 4.5s full-screen long-note walls / BGA flashes inside gameplay (never bridges intro/outro!)
+    # Bridge brief <= 4.5s full-screen long-note walls / BGA flashes inside gameplay,
+    # but NEVER bridge dark/black fades, retry loading transitions, or ESC pause menus!
     gp_runs = _find_runs_1d(is_gameplay, min_len=max(10, int(round(fps * 1.0))))
     merged_gp: List[Tuple[int, int]] = []
     bridge_gap = max(12, int(round(fps * 4.5)))
+    min_dark_break = max(6, int(round(fps * 0.6)))
     for s, e in gp_runs:
         if merged_gp and (s - merged_gp[-1][1]) <= bridge_gap:
-            merged_gp[-1] = (merged_gp[-1][0], e)
-        else:
-            merged_gp.append((s, e))
+            prev_e = merged_gp[-1][1]
+            gap_len = s - prev_e - 1
+            is_dark_break = (
+                gap_len >= min_dark_break
+                and float(np.mean(dark_diff_all[prev_e + 1 : s] > 0.30)) >= 0.45
+            )
+            if not is_dark_break:
+                merged_gp[-1] = (merged_gp[-1][0], e)
+                continue
+        merged_gp.append((s, e))
 
     if merged_gp:
         auto_t0, auto_t1 = max(merged_gp, key=lambda r: r[1] - r[0])
@@ -1747,10 +1992,14 @@ def extract_chart_from_video(
         if g_med <= 3.5 and g_p85 <= 7.5 and float(np.mean(e_min <= 10.0)) >= 0.88:
             t_lo_g, t_hi_g = float(all_ts[0]), float(all_ts[-1])
             edges = np.linspace(t_lo_g, t_hi_g, 7)
+            v_dom_g = max(plateaus, key=lambda p: p[1] - p[0])[2]
             slice_ok = True
             for ps_g, pe_g, _pv_g in plateaus:
                 pm = (all_ts >= ps_g + 120.0) & (all_ts <= pe_g - 80.0)
-                if int(pm.sum()) >= 8 and float(np.median(e_min[pm])) > 5.5:
+                n_pm = int(pm.sum())
+                if (n_pm >= 8 and float(np.median(e_min[pm])) > 5.5) or (
+                    n_pm >= 1 and (_pv_g / max(1.0, v_dom_g)) >= 2.0
+                ):
                     slice_ok = False
                     break
             if slice_ok:
@@ -1761,6 +2010,24 @@ def extract_chart_from_video(
                         break
             if slice_ok:
                 plateaus = []
+
+    if len(plateaus) >= 2:
+        # Guard against spurious sparse opening plateaus (e.g. residual lobby/fade frames before real gameplay
+        # producing an absurdly slow or fast v_open that would corrupt base_bpm and cascade to every change).
+        while len(plateaus) >= 2:
+            richest_chk = max(
+                plateaus,
+                key=lambda p: sum(1 for n in parsed_notes if p[0] <= n["time_ms"] <= p[1]),
+            )
+            if plateaus[0] is richest_chk:
+                break
+            open_n_chk = [n for n in parsed_notes if plateaus[0][0] <= n["time_ms"] <= plateaus[0][1]]
+            ratio_chk = plateaus[0][2] / max(1.0, richest_chk[2])
+            if len(open_n_chk) < 10 and (ratio_chk < 0.42 or ratio_chk > 2.30):
+                plateaus[1] = (plateaus[0][0], plateaus[1][1], plateaus[1][2])
+                plateaus.pop(0)
+            else:
+                break
 
     if len(plateaus) >= 2:
         # SOFLAN song: estimate base_bpm from a SINGLE contiguous plateau — NEVER pool disjoint plateaus
@@ -1784,6 +2051,13 @@ def extract_chart_from_video(
             raw_open_bpm = eff_bpm_dom * (v_open / max(1.0, richest_p[2]))
             while raw_open_bpm > 360.0:
                 raw_open_bpm *= 0.5
+            # Sanity gate: a sparse opening plateau must not bend base_bpm outside [0.5, 2.0]x dominant plateau
+            if len(open_notes) < 20 and (
+                raw_open_bpm < 0.50 * eff_bpm_dom
+                or raw_open_bpm > 2.00 * eff_bpm_dom
+                or raw_open_bpm < 55.0
+            ):
+                raw_open_bpm = eff_bpm_dom
             eff_bpm = float(round(raw_open_bpm)) if abs(raw_open_bpm - round(raw_open_bpm)) <= 0.45 else (round(raw_open_bpm * 2.0) / 2.0)
             _, eff_offset = _estimate_bpm_and_offset(open_notes if len(open_notes) >= 8 else (base_notes or parsed_notes), user_bpm=eff_bpm)
 
@@ -2107,8 +2381,8 @@ def extract_chart_from_video(
             "source": "video_kymograph",
             "video_width": w_vid,
             "video_height": h_vid,
-            "video_fps": fps,
-            "duration_sec": info["duration_sec"],
+            "video_fps": round(fps, 3),
+            "duration_sec": info["duration_sec"] if info["duration_sec"] > 0 else round(T / fps, 3),
             "gameplay_start_sec": round(trim_t0 / fps, 2),
             "gameplay_end_sec": round(trim_t1 / fps, 2),
             "auto_trim_start_sec": round(auto_t0 / fps, 2),

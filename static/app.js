@@ -122,6 +122,8 @@
 
     hasSourceMedia: false,
     isVideoChart: false,
+    isExporting: false,
+    extractReqId: 0,
     videoMeta: null,
     videoRoi: null,
     showVideoRoi: true,
@@ -294,6 +296,20 @@
 
   function setStatus(msg) {
     el.statusLeft.textContent = msg;
+  }
+
+  async function readJsonSafe(res, fallbackMsg = "서버 응답을 처리할 수 없습니다.") {
+    const raw = await res.text();
+    try {
+      return raw ? JSON.parse(raw) : {};
+    } catch (_) {
+      return { detail: raw.trim().slice(0, 240) || `${fallbackMsg} (HTTP ${res.status})` };
+    }
+  }
+
+  function setExportButtonsDisabled(disabled) {
+    el.exportBtns.forEach((btn) => { btn.disabled = disabled; });
+    if (el.btnExpPlanePng) el.btnExpPlanePng.disabled = disabled;
   }
 
   function syncContextualPanels() {
@@ -1363,7 +1379,7 @@
     el.modeBtns.forEach((b) => b.classList.toggle("active", b.dataset.mode === state.mode));
 
     state.isVideoChart = parsed.layout_style === "video_kymograph";
-    state.isManualCvChart = parsed.layout_style !== "dom_exact" && !state.isVideoChart;
+    state.isManualCvChart = parsed.layout_style !== "dom_exact" && parsed.layout_style !== "json_loaded" && !state.isVideoChart;
     state.baseBpm = Number(parsed.base_bpm) || state.baseBpm;
     if (parsed.offset_ms != null) {
       state.offsetMs = Number(parsed.offset_ms) || 0;
@@ -1499,6 +1515,7 @@
   }
 
   async function runExport(exportType) {
+    if (state.isExporting) return;
     if (!state.notes.length) {
       setStatus("출력할 채보 노트가 없습니다.");
       return;
@@ -1510,6 +1527,8 @@
       wav_only: "클랩 WAV 오디오",
     };
 
+    state.isExporting = true;
+    setExportButtonsDisabled(true);
     el.exportNotice.hidden = false;
     el.exportDownloadLink.hidden = true;
     el.exportNoticeText.textContent = `${labelMap[exportType]} 생성 중...`;
@@ -1527,6 +1546,7 @@
           base_bpm: state.baseBpm,
           offset_ms: effOffset,
           preserve_time_ms: state.isVideoChart,
+          include_source_audio: state.hasSourceMedia,
           bpm_changes: state.bpmChanges,
           notes: state.notes,
           preset: state.activePreset,
@@ -1541,7 +1561,7 @@
           clap_offset_ms: state.audioLatencyMs || 0,
         }),
       });
-      const data = await res.json();
+      const data = await readJsonSafe(res, "출력 실패");
       if (!res.ok) throw new Error(data.detail || "출력 실패");
 
       el.exportNoticeText.textContent = `완료: ${data.filename} (${data.size_mb} MB · ${data.elapsed_sec}초)`;
@@ -1552,6 +1572,9 @@
     } catch (err) {
       el.exportNoticeText.textContent = `출력 오류: ${err.message}`;
       setStatus(`출력 오류: ${err.message}`);
+    } finally {
+      state.isExporting = false;
+      setExportButtonsDisabled(false);
     }
   }
 
@@ -1597,19 +1620,23 @@
     }
     syncContextualPanels();
     setStatus(`수동 채보 이미지 업로드 중: ${filename}`);
-    const res = await fetch(`/api/upload/chart_image?filename=${encodeURIComponent(filename)}`, {
-      method: "POST",
-      body: blob,
-    });
-    const info = await res.json();
-    if (!res.ok) {
-      setStatus(`이미지 로드 오류: ${info.detail}`);
-      return;
+    try {
+      const res = await fetch(`/api/upload/chart_image?filename=${encodeURIComponent(filename)}`, {
+        method: "POST",
+        body: blob,
+      });
+      const info = await readJsonSafe(res, "이미지 업로드 실패");
+      if (!res.ok) {
+        setStatus(`이미지 로드 오류: ${info.detail || "알 수 없는 오류"}`);
+        return;
+      }
+      await loadChartImageElement(`${info.url}?t=${Date.now()}`);
+      state.bpmChanges = [];
+      await reparseCurrentImage();
+      seekToFirstNotePreview();
+    } catch (err) {
+      setStatus(`이미지 로드 오류: ${err.message || "네트워크 또는 파일 처리 오류"}`);
     }
-    await loadChartImageElement(`${info.url}?t=${Date.now()}`);
-    state.bpmChanges = [];
-    await reparseCurrentImage();
-    seekToFirstNotePreview();
   }
 
   async function applyLoadedGameplayVideo(info, displayName, autoExtract = true) {
@@ -1646,6 +1673,7 @@
 
   async function uploadGameplayVideoFile(file) {
     pausePlayback();
+    state.extractReqId++;
     setStatus(`플레이 영상 로드 및 기어·키모드 자동 탐지 중: ${file.name} (용량에 따라 수 초 소요)...`);
     const meta = extractMetaFromFilename(file.name);
     if (meta.mode) {
@@ -1654,21 +1682,25 @@
     }
     if (meta.title) el.inputExportTitle.value = meta.title;
 
-    const res = await fetch(`/api/upload/source_media?filename=${encodeURIComponent(file.name)}`, {
-      method: "POST",
-      body: file,
-    });
-    const info = await res.json();
-    if (!res.ok) {
-      setStatus(`영상 로드 오류: ${info.detail || "알 수 없는 오류"}`);
-      return;
+    try {
+      const res = await fetch(`/api/upload/source_media?filename=${encodeURIComponent(file.name)}`, {
+        method: "POST",
+        body: file,
+      });
+      const info = await readJsonSafe(res, "영상 파일을 읽거나 분석할 수 없습니다.");
+      if (!res.ok) {
+        setStatus(`영상 로드 오류 (${file.name}): ${info.detail || "손상되었거나 지원하지 않는 영상 파일입니다."}`);
+        return;
+      }
+      if (info.detected_mode) {
+        state.mode = info.detected_mode;
+        el.modeBtns.forEach((b) => b.classList.toggle("active", b.dataset.mode === state.mode));
+      }
+      await applyLoadedGameplayVideo(info, file.name);
+      await extractChartFromLoadedVideo();
+    } catch (err) {
+      setStatus(`영상 로드 오류 (${file.name}): ${err.message || "네트워크 오류 또는 손상된 파일입니다."}`);
     }
-    if (info.detected_mode) {
-      state.mode = info.detected_mode;
-      el.modeBtns.forEach((b) => b.classList.toggle("active", b.dataset.mode === state.mode));
-    }
-    await applyLoadedGameplayVideo(info, file.name);
-    await extractChartFromLoadedVideo();
   }
 
   async function importYoutubeVideo() {
@@ -1681,6 +1713,7 @@
       return;
     }
     pausePlayback();
+    state.extractReqId++;
     el.btnSubmitYoutube.disabled = true;
     el.inputYoutubeUrl.disabled = true;
     el.lblYtStatus.hidden = false;
@@ -1699,7 +1732,7 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ url: rawUrl, mode: state.mode }),
       });
-      const info = await res.json();
+      const info = await readJsonSafe(res, "다운로드 실패");
       if (!res.ok) throw new Error(info.detail || "다운로드 실패");
 
       if (info.detected_mode) {
@@ -1738,7 +1771,7 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ mode: state.mode }),
       });
-      const data = await res.json();
+      const data = await readJsonSafe(res, "탐지 실패");
       if (!res.ok) throw new Error(data.detail || "탐지 실패");
       state.videoRoi = data.roi;
       if (data.detected_mode) {
@@ -1757,10 +1790,13 @@
       return;
     }
     pausePlayback();
+    const reqId = ++state.extractReqId;
     el.btnExtractFromVideo.disabled = true;
     const t0 = performance.now();
     const timer = setInterval(() => {
-      el.btnExtractFromVideo.textContent = `추출 중... ${((performance.now() - t0) / 1000).toFixed(1)}s`;
+      if (reqId === state.extractReqId) {
+        el.btnExtractFromVideo.textContent = `추출 중... ${((performance.now() - t0) / 1000).toFixed(1)}s`;
+      }
     }, 200);
     setStatus("플레이 영상에서 시공간 궤적 추적으로 노트·클랩음 추출 중...");
 
@@ -1782,32 +1818,59 @@
           end_sec: eVal !== "" ? Number(eVal) : null,
         }),
       });
-      const data = await res.json();
+      if (reqId !== state.extractReqId) return;
+      const data = await readJsonSafe(res, "추출 실패");
+      if (reqId !== state.extractReqId) return;
       if (!res.ok) throw new Error(data.detail || "추출 실패");
 
       if (data.plane_chart_url) {
         await loadChartImageElement(`${data.plane_chart_url}?t=${Date.now()}`);
+        if (reqId !== state.extractReqId) return;
       }
       await applyParsedChart(data.parsed);
       const m = data.parsed.meta || {};
+      const vw = m.video_width || (state.videoMeta && (state.videoMeta.video_width || state.videoMeta.width)) || 1920;
+      const vh = m.video_height || (state.videoMeta && (state.videoMeta.video_height || state.videoMeta.height)) || 1080;
+      const vfps = m.video_fps || (state.videoMeta && (state.videoMeta.video_fps || state.videoMeta.fps)) || 60;
+      state.videoMeta = {
+        ...(state.videoMeta || {}),
+        ...m,
+        width: vw,
+        height: vh,
+        fps: vfps,
+        video_width: vw,
+        video_height: vh,
+        video_fps: vfps,
+        roi: state.videoRoi ? { ...state.videoRoi } : (m.roi || (state.videoMeta && state.videoMeta.roi) || null),
+      };
       if (m.gameplay_start_sec != null && sVal === "") el.numVidStartSec.value = m.gameplay_start_sec;
       if (m.gameplay_end_sec != null && eVal === "") el.numVidEndSec.value = m.gameplay_end_sec;
       const startPlayMs = (m.gameplay_start_sec || 0) * 1000;
       seekToMs(startPlayMs, false);
       const took = ((performance.now() - t0) / 1000).toFixed(1);
-      const r = data.parsed.stats.roles || {};
+      const r = (data.parsed.stats && data.parsed.stats.roles) || {};
       const trimInfo = (m.gameplay_end_sec != null)
         ? ` · 구간 ${m.gameplay_start_sec}s~${m.gameplay_end_sec}s`
         : "";
-      setStatus(
-        `추출 & 평면 채보 생성 완료 (${took}초) — 노트 ${data.parsed.notes.length.toLocaleString()}개 (롱 ${r.long || 0} · 사이드 ${r.side || 0}) · BPM ${data.parsed.base_bpm}${trimInfo}`
-      );
+      if (!data.parsed.notes || data.parsed.notes.length === 0) {
+        setStatus(
+          `경고: 추출된 노트가 0개입니다 (${took}초) — 기어 영역(ROI)·판정선 위치, 구간 설정 또는 영상 프레임을 확인해 주세요.`
+        );
+      } else {
+        setStatus(
+          `추출 & 평면 채보 생성 완료 (${took}초) — 노트 ${data.parsed.notes.length.toLocaleString()}개 (롱 ${r.long || 0} · 사이드 ${r.side || 0}) · BPM ${data.parsed.base_bpm}${trimInfo}`
+        );
+      }
     } catch (err) {
-      setStatus(`추출 오류: ${err.message}`);
+      if (reqId === state.extractReqId) {
+        setStatus(`추출 오류: ${err.message}`);
+      }
     } finally {
       clearInterval(timer);
-      el.btnExtractFromVideo.disabled = false;
-      el.btnExtractFromVideo.textContent = "채보·클랩 추출";
+      if (reqId === state.extractReqId) {
+        el.btnExtractFromVideo.disabled = false;
+        el.btnExtractFromVideo.textContent = "채보·클랩 추출";
+      }
     }
   }
 
@@ -1850,10 +1913,13 @@
   }
 
   async function exportPlaneChartPng() {
+    if (state.isExporting) return;
     if (!state.notes.length) {
       setStatus("평면 채보로 내보낼 노트가 없습니다.");
       return;
     }
+    state.isExporting = true;
+    setExportButtonsDisabled(true);
     el.exportNotice.hidden = false;
     el.exportDownloadLink.hidden = true;
     el.exportNoticeText.textContent = "평면 채보 PNG 생성 중...";
@@ -1871,7 +1937,7 @@
           color_mode: state.colorMode,
         }),
       });
-      const data = await res.json();
+      const data = await readJsonSafe(res, "PNG 생성 실패");
       if (!res.ok) throw new Error(data.detail || "PNG 생성 실패");
       if (data.columns) state.columnsOverlay = data.columns;
       await loadChartImageElement(`${data.download_url}?t=${Date.now()}`);
@@ -1883,6 +1949,9 @@
     } catch (err) {
       el.exportNoticeText.textContent = `PNG 오류: ${err.message}`;
       setStatus(`PNG 오류: ${err.message}`);
+    } finally {
+      state.isExporting = false;
+      setExportButtonsDisabled(false);
     }
   }
 
@@ -1948,6 +2017,7 @@
 
   function closeLoadedVideo() {
     pausePlayback();
+    state.extractReqId++;
     el.videoPlayer.removeAttribute("src");
     el.videoPlayer.load();
     state.hasSourceMedia = false;
@@ -1956,6 +2026,7 @@
     state.videoRoi = null;
     syncContextualPanels();
     if (state.activeTab === "video") switchTab("chart");
+    fetch("/api/source_media", { method: "DELETE" }).catch(() => {});
     setStatus("플레이 영상을 닫았습니다.");
   }
 
@@ -2077,6 +2148,21 @@
       el.btnSaveToLibrary.textContent = "저장 중...";
     }
     try {
+      const baseMeta = state.videoMeta || {};
+      const sTrim = el.numVidStartSec ? el.numVidStartSec.value.trim() : "";
+      const eTrim = el.numVidEndSec ? el.numVidEndSec.value.trim() : "";
+      const saveMeta = state.hasSourceMedia ? {
+        ...baseMeta,
+        width: baseMeta.video_width || baseMeta.width || el.videoPlayer.videoWidth || 1920,
+        height: baseMeta.video_height || baseMeta.height || el.videoPlayer.videoHeight || 1080,
+        fps: baseMeta.video_fps || baseMeta.fps || 60,
+        video_width: baseMeta.video_width || baseMeta.width || el.videoPlayer.videoWidth || 1920,
+        video_height: baseMeta.video_height || baseMeta.height || el.videoPlayer.videoHeight || 1080,
+        video_fps: baseMeta.video_fps || baseMeta.fps || 60,
+        roi: state.videoRoi ? { ...state.videoRoi } : (baseMeta.roi || null),
+        ...(sTrim !== "" && Number.isFinite(Number(sTrim)) ? { gameplay_start_sec: Number(sTrim) } : {}),
+        ...(eTrim !== "" && Number.isFinite(Number(eTrim)) ? { gameplay_end_sec: Number(eTrim) } : {}),
+      } : baseMeta;
       const res = await fetch("/api/library/save", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -2091,11 +2177,11 @@
           plane_color_mode: state.colorMode,
           clap_offset_ms: state.audioLatencyMs || 0,
           include_video: state.hasSourceMedia,
-          meta: state.videoMeta || {},
+          meta: saveMeta,
           notes: state.notes,
         }),
       });
-      const data = await res.json();
+      const data = await readJsonSafe(res, "보관함 저장 실패");
       if (!res.ok) throw new Error(data.detail || "보관함 저장 실패");
       state.activeLibraryId = data.item.id;
       await fetchLibraryList();
@@ -2113,10 +2199,11 @@
 
   async function loadLibraryItem(itemId) {
     pausePlayback();
+    state.extractReqId++;
     setStatus("보관함에서 채보 불러오는 중...");
     try {
       const res = await fetch(`/api/library/${encodeURIComponent(itemId)}`);
-      const data = await res.json();
+      const data = await readJsonSafe(res, "불러오기 실패");
       if (!res.ok) throw new Error(data.detail || "불러오기 실패");
 
       state.activeLibraryId = data.item.id;
@@ -2131,16 +2218,23 @@
         el.videoPlayer.load();
         state.hasSourceMedia = true;
         const m = (data.parsed && data.parsed.meta) || {};
+        const vw = m.video_width || m.width || 1920;
+        const vh = m.video_height || m.height || 1080;
+        const vfps = m.video_fps || m.fps || 60;
         state.videoMeta = {
-          width: m.video_width || 1920,
-          height: m.video_height || 1080,
-          fps: m.video_fps || 60,
+          ...m,
+          width: vw,
+          height: vh,
+          fps: vfps,
+          video_width: vw,
+          video_height: vh,
+          video_fps: vfps,
           duration_sec: m.duration_sec || 0,
         };
-        if (m.roi) state.videoRoi = { ...m.roi };
+        state.videoRoi = m.roi ? { ...m.roi } : null;
         el.numVidStartSec.value = m.gameplay_start_sec != null ? m.gameplay_start_sec : "";
         el.numVidEndSec.value = m.gameplay_end_sec != null ? m.gameplay_end_sec : "";
-        el.lblVideoInfo.textContent = `보관함 영상: ${data.item.title}`;
+        el.lblVideoInfo.textContent = `보관함 영상: ${data.item.title} (${vw}×${vh} · ${vfps}fps)`;
       } else {
         el.videoPlayer.removeAttribute("src");
         el.videoPlayer.load();
@@ -2323,7 +2417,7 @@
           await loadChartJsonFile(f);
         } else if (f.type.startsWith("image/") || /\.(png|jpe?g|webp|bmp)$/i.test(f.name)) {
           await uploadAndParseChartBlob(f, f.name);
-        } else if (f.type.startsWith("video/") || /\.(mp4|webm|mkv|mov)$/i.test(f.name)) {
+        } else if (f.type.startsWith("video/") || /\.(mp4|webm|mkv|mov|avi|flv|ts|m4v)$/i.test(f.name)) {
           await uploadGameplayVideoFile(f);
         }
       }
