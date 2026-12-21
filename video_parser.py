@@ -120,8 +120,9 @@ def auto_detect_gear_roi(video_path: Path, mode: str = "4B") -> Dict[str, Any]:
     cap = cv2.VideoCapture(str(video_path))
     idxs = np.linspace(int(n * 0.14), int(n * 0.86), 24, dtype=int)
     samples: List[np.ndarray] = []
-    # Downscale to max width 960 for blazing-fast auto-ROI detection
-    ds = max(1.0, w / 960.0)
+    # Normalize primarily by screen HEIGHT (target sh ~ 540, capped at sw <= 1920)
+    # so 16:9, 16:10, 4:3, 21:9, and 32:9 super-ultrawide all preserve crisp gear geometry!
+    ds = max(1.0, h / 540.0, w / 1920.0)
     sw, sh = max(160, int(round(w / ds))), max(120, int(round(h / ds)))
     for fi in idxs:
         cap.set(cv2.CAP_PROP_POS_FRAMES, int(fi))
@@ -166,7 +167,8 @@ def auto_detect_gear_roi(video_path: Path, mode: str = "4B") -> Dict[str, Any]:
     hit_pos_100 = (vpos > 100).sum(axis=0)  # (sh, sw)
     hit_pos = (vpos > 45).sum(axis=0)       # (sh, sw)
     hit_neg = (vneg > 45).sum(axis=0)       # (sh, sw)
-    v_edge = (np.abs(vpos[:, 4:, :].astype(np.int16) - vpos[:, :-4, :].astype(np.int16)) > 70).sum(axis=0)
+    edge_step = max(2, int(round(sh * 4.0 / 540.0)))
+    v_edge = (np.abs(vpos[:, edge_step:, :].astype(np.int16) - vpos[:, :-edge_step, :].astype(np.int16)) > 70).sum(axis=0)
     max_note_hits = max(4, int(n_vf * 0.72))
     bright_mask = (
         (hit_pos_100 >= 2)
@@ -183,15 +185,16 @@ def auto_detect_gear_roi(video_path: Path, mode: str = "4B") -> Dict[str, Any]:
 
     # Scan upper highway (6%..56% of height) above MAX 100% / circular hit-explosion halos
     # so big hit effects & side fever rails never bloat [x0, x1].
+    # Gear width scales with screen HEIGHT (sh), never ultrawide width (sw)!
     y_scan_a, y_scan_b = int(sh * 0.06), int(sh * 0.56)
-    max_hw = int(min(sw * 0.68, sh * 0.74))
-    min_hw = max(int(sw * 0.12), int(sh * 0.18))
-    gap_tol = max(6, int(sw * 0.035))
+    max_hw = int(min(sw * 0.72, sh * 0.74))
+    min_hw = max(36, int(sh * 0.18))
+    gap_tol = max(6, int(sh * 0.06))
 
     def _find_best_highway(active_2d: np.ndarray, use_edge_score: bool = True) -> Optional[Tuple[int, int]]:
         col_hits = active_2d[y_scan_a:y_scan_b, :].sum(axis=0)
         col_mask = col_hits > max(10, int((y_scan_b - y_scan_a) * 0.12))
-        x_runs = _find_runs_1d(col_mask, min_len=max(8, int(sw * 0.03)))
+        x_runs = _find_runs_1d(col_mask, min_len=max(8, int(sh * 0.05)))
         merged_x: List[Tuple[int, int]] = []
         for s, e in x_runs:
             if merged_x and s - merged_x[-1][1] <= gap_tol:
@@ -283,8 +286,10 @@ def auto_detect_gear_roi(video_path: Path, mode: str = "4B") -> Dict[str, Any]:
         strip_bg = bg[j_lo:j_hi, sx0 + 4 : max(sx0 + 6, sx1 - 4)].astype(np.float32)
         row_luma = strip_bg.mean(axis=(1, 2))
         row_std = strip_bg.mean(axis=2).std(axis=1)
-        kern = np.ones(19, dtype=np.float32) / 19.0
-        local_avg = np.convolve(np.pad(row_luma, (9, 9), mode="edge"), kern, mode="valid")
+        k_j = max(9, int(round(sh * 19.0 / 540.0)) | 1)
+        pad_j = k_j // 2
+        kern = np.ones(k_j, dtype=np.float32) / float(k_j)
+        local_avg = np.convolve(np.pad(row_luma, (pad_j, pad_j), mode="edge"), kern, mode="valid")
         score_j = (row_luma - local_avg) + 0.35 * row_luma - 0.85 * row_std
         sy_judge = j_lo + int(np.argmax(score_j))
 
@@ -457,7 +462,7 @@ def _estimate_bpm_and_offset(
                         r8_h = float(abs(np.mean(np.exp(1j * (8.0 * a_h)))))
                         cond_stream = (f32 >= 0.10 and (f32 / max(0.01, f16)) >= 0.18 and r8_h > r4_h)
                         cond_jazz = (
-                            r8_h >= 0.75 * r4_h
+                            r8_h >= 0.68 * r4_h
                             and r2_h < 0.15
                             and f16 >= 0.35
                             and f24 >= 0.12
@@ -994,6 +999,7 @@ def extract_chart_from_video(
     }
 
     # 3. Auto-estimate nominal scroll velocity v_nom (px per 1/fps frame)
+    # Start at dy=2 so high-refresh (120/144fps) or low-res (480p) low-speed recordings never hit a floor!
     max_dy = min(180, Y // 3)
     scores = np.zeros(max_dy, dtype=np.float64)
     step_cc = max(1, len(unique_ts) // 350)
@@ -1007,9 +1013,9 @@ def extract_chart_from_video(
             b = masks_main[k][t2].astype(np.float32)
             if a.sum() < 10 or b.sum() < 10:
                 continue
-            for dy in range(4, max_dy):
+            for dy in range(2, max_dy):
                 scores[dy] += float(np.dot(a[:-dy], b[dy:])) / float(dt)
-    v_nom = float(np.argmax(scores[4:]) + 4) if float(scores[4:].max()) > 0 else 20.0
+    v_nom = float(np.argmax(scores[2:]) + 2) if float(scores[2:].max()) > 0 else 20.0
 
     # 4. Compute exact per-step consensus dy AND local sliding-window velocity v_local(t)
     frame_dy = np.full(T, v_nom, dtype=np.float32)
@@ -1044,9 +1050,11 @@ def extract_chart_from_video(
     # Measure robust multi-frame velocity v_local over ~0.16s spans (cancels 30fps phase jitter!)
     # Skip stationary UI boxes (e.g. countdown key guides "LEFT Shift / A S D" sitting at identical y
     # across consecutive frames) so fading key guides before Note 1 never inject bogus 5 px/frame velocities!
+    static_tol = min(1.5, max(0.5, 0.25 * v_nom))
+
     def _is_static_run(r_list_adj: List[Tuple[int, int, float, float]], yt_f: float, yb_f: float) -> bool:
         for _ayt, _ayb, ayt_f, ayb_f in r_list_adj:
-            if abs(ayb_f - yb_f) < 1.5 and abs(ayt_f - yt_f) < 1.5:
+            if abs(ayb_f - yb_f) < static_tol and abs(ayt_f - yt_f) < static_tol:
                 return True
         return False
 
@@ -1129,8 +1137,9 @@ def extract_chart_from_video(
             arr_d = np.array(dys_f, dtype=np.float64)
             best_c = 0
             best_v = np.nan
+            dy_tol = max(1.0, Y * (2.0 / 560.0))
             for v_c in arr_d:
-                in_c = arr_d[np.abs(arr_d - v_c) <= 2.0]
+                in_c = arr_d[np.abs(arr_d - v_c) <= dy_tol]
                 if len(in_c) > best_c:
                     best_c = len(in_c)
                     best_v = float(np.median(in_c))
@@ -1279,7 +1288,7 @@ def extract_chart_from_video(
                     pred_shift = dy_step if tr["last_t"] == prev_u else (v_global * age)
                 pred_yb = tr["last_yb"] + pred_shift
                 pred_yt = tr["last_yt"] + pred_shift
-                tol = max(12.0, 0.35 * pred_shift)
+                tol = max(Y * 0.020, 0.35 * pred_shift)
                 best_j = -1
                 best_err = 1e9
                 for j, (yt, yb, yt_f, yb_f) in enumerate(runs):
