@@ -147,9 +147,11 @@ def auto_detect_gear_roi(video_path: Path, mode: str = "4B") -> Dict[str, Any]:
     delta = stack - bg[None, :, :, :]  # (S, sh, sw, 3)
     diffs = np.max(np.abs(delta), axis=3)  # (S, sh, sw)
 
-    # Filter out any non-gameplay frames (intro/outro/loading where > 60% of screen differs from median bg)
+    # Filter out any non-gameplay frames (intro/outro/loading where > 60% of screen differs from median bg).
+    # If >= half the samples exceed 60% diff, a bright full-screen BGA is playing — keep all samples so
+    # fast high-BPM songs aren't starved of note hits in the upper highway!
     valid_frames = [i for i in range(len(samples)) if float((diffs[i] > 50).mean()) < 0.60]
-    if len(valid_frames) < 4:
+    if len(valid_frames) < max(12, len(samples) // 2):
         valid_frames = list(range(len(samples)))
     vdiffs = diffs[valid_frames]
     vdelta = delta[valid_frames]
@@ -158,26 +160,35 @@ def auto_detect_gear_roi(video_path: Path, mode: str = "4B") -> Dict[str, Any]:
     n_vf = len(valid_frames)
 
     # Intermittent bright-note bursts on a steady gear background:
-    # Notes are predominantly brighter than the temporal-median bg (vpos > 45)
-    # and rarely drop far below bg, whereas moving BGA fluctuates symmetrically
-    # (both positive & negative) or changes on >70% of frames.
-    hit_pos = (vpos > 45).sum(axis=0)  # (sh, sw)
-    hit_neg = (vneg > 45).sum(axis=0)  # (sh, sw)
+    # Notes are blazing bright bursts (vpos > 100) over a steady bg, whereas dim/dark BGAs only
+    # flicker slightly (vpos ~45..85) and bright moving BGAs fluctuate symmetrically (high hit_neg).
+    # Vertical edge energy (|vpos[y+4] - vpos[y]| > 70) further favors crisp falling notes over flat BGA flashes.
+    hit_pos_100 = (vpos > 100).sum(axis=0)  # (sh, sw)
+    hit_pos = (vpos > 45).sum(axis=0)       # (sh, sw)
+    hit_neg = (vneg > 45).sum(axis=0)       # (sh, sw)
+    v_edge = (np.abs(vpos[:, 4:, :].astype(np.int16) - vpos[:, :-4, :].astype(np.int16)) > 70).sum(axis=0)
     max_note_hits = max(4, int(n_vf * 0.72))
+    bright_mask = (
+        (hit_pos_100 >= 2)
+        & (hit_pos_100 <= max_note_hits)
+        & (hit_neg <= np.maximum(2, (hit_pos * 0.55).astype(np.int32)))
+    )
     note_mask = (
         (hit_pos >= 2)
         & (hit_pos <= max_note_hits)
-        & (hit_neg <= np.maximum(1, (hit_pos * 0.45).astype(np.int32)))
+        & (hit_neg <= np.maximum(2, (hit_pos * 0.55).astype(np.int32)))
     )
     # Fallback symmetric mask (e.g. inverted light gear skin)
     sym_mask = (vdiffs > 55).sum(axis=0) >= 2
 
-    y_scan_a, y_scan_b = int(sh * 0.08), int(sh * 0.72)
+    # Scan upper highway (6%..56% of height) above MAX 100% / circular hit-explosion halos
+    # so big hit effects & side fever rails never bloat [x0, x1].
+    y_scan_a, y_scan_b = int(sh * 0.06), int(sh * 0.56)
     max_hw = int(min(sw * 0.68, sh * 0.74))
     min_hw = max(int(sw * 0.12), int(sh * 0.18))
     gap_tol = max(6, int(sw * 0.035))
 
-    def _find_best_highway(active_2d: np.ndarray) -> Optional[Tuple[int, int]]:
+    def _find_best_highway(active_2d: np.ndarray, use_edge_score: bool = True) -> Optional[Tuple[int, int]]:
         col_hits = active_2d[y_scan_a:y_scan_b, :].sum(axis=0)
         col_mask = col_hits > max(10, int((y_scan_b - y_scan_a) * 0.12))
         x_runs = _find_runs_1d(col_mask, min_len=max(8, int(sw * 0.03)))
@@ -188,6 +199,7 @@ def auto_detect_gear_roi(video_path: Path, mode: str = "4B") -> Dict[str, Any]:
             else:
                 merged_x.append((s, e))
 
+        ey_b = min(v_edge.shape[0], y_scan_b)
         best_cand: Optional[Tuple[int, int]] = None
         best_sc = -1.0
         for s, e in merged_x:
@@ -195,14 +207,18 @@ def auto_detect_gear_roi(video_path: Path, mode: str = "4B") -> Dict[str, Any]:
             if rw < min_hw:
                 continue
             if rw <= max_hw:
-                sc = float(col_hits[s : e + 1].sum())
+                if use_edge_score and ey_b > y_scan_a:
+                    sc = float(v_edge[y_scan_a:ey_b, s : e + 1].sum()) + 0.25 * float(col_hits[s : e + 1].sum())
+                else:
+                    sc = float(col_hits[s : e + 1].sum())
                 if sc > best_sc:
                     best_sc = sc
                     best_cand = (s, e)
             else:
                 # If BGA noise bridged onto the gear, pick the densest gear-sized sub-window
                 win = min(rw, int(sh * 0.48))
-                csum = np.concatenate(([0.0], np.cumsum(col_hits[s : e + 1], dtype=np.float64)))
+                col_w = (v_edge[y_scan_a:ey_b, s : e + 1].sum(axis=0) if (use_edge_score and ey_b > y_scan_a) else col_hits[s : e + 1]).astype(np.float64)
+                csum = np.concatenate(([0.0], np.cumsum(col_w)))
                 win_sums = csum[win:] - csum[:-win]
                 bi = int(np.argmax(win_sums))
                 sc = float(win_sums[bi])
@@ -211,11 +227,14 @@ def auto_detect_gear_roi(video_path: Path, mode: str = "4B") -> Dict[str, Any]:
                     best_cand = (s + bi, s + bi + win - 1)
         return best_cand
 
-    active_mask = note_mask
-    best_x = _find_best_highway(note_mask)
+    active_mask = bright_mask
+    best_x = _find_best_highway(bright_mask, use_edge_score=True)
+    if best_x is None:
+        active_mask = note_mask
+        best_x = _find_best_highway(note_mask, use_edge_score=True)
     if best_x is None:
         active_mask = sym_mask
-        best_x = _find_best_highway(sym_mask)
+        best_x = _find_best_highway(sym_mask, use_edge_score=False)
 
     if best_x is None:
         return {
@@ -230,25 +249,43 @@ def auto_detect_gear_roi(video_path: Path, mode: str = "4B") -> Dict[str, Any]:
         }
 
     sx0, sx1 = best_x
-    # Find vertical active span inside [sx0..sx1]
-    row_hits = active_mask[:, sx0 : sx1 + 1].sum(axis=1)
-    y_runs = _find_runs_1d(row_hits > max(6, int((sx1 - sx0) * 0.15)), min_len=int(sh * 0.25))
+    # Find vertical active span inside [sx0..sx1]:
+    # Once [sx0..sx1] is locked, even a fast 228+ BPM song has bright note hits (vpos > 75) on >=1 frame
+    # across the entire visible upper highway (while staying 0 above any opaque SUDDEN+ lane cover).
+    if active_mask is bright_mask or active_mask is note_mask:
+        row_src = ((vpos[:, :, sx0 : sx1 + 1] > 75).sum(axis=0) >= 1) | (hit_pos[:, sx0 : sx1 + 1] >= 2)
+    else:
+        row_src = active_mask[:, sx0 : sx1 + 1]
+    row_hits = row_src.sum(axis=1)
+    y_runs_raw = _find_runs_1d(row_hits > max(6, int((sx1 - sx0) * 0.12)), min_len=max(8, int(sh * 0.06)))
+    y_runs: List[Tuple[int, int]] = []
+    y_gap_tol = max(12, int(sh * 0.14))
+    for rs, re in y_runs_raw:
+        if rs > int(sh * 0.80):
+            continue
+        if y_runs and rs < int(sh * 0.65) and (rs - y_runs[-1][1] <= y_gap_tol):
+            y_runs[-1] = (y_runs[-1][0], re)
+        else:
+            y_runs.append((rs, re))
+    y_runs = [r for r in y_runs if (r[1] - r[0]) >= int(sh * 0.25)]
     if y_runs:
         sy0, sy_end = max(y_runs, key=lambda r: r[1] - r[0])
     else:
         sy0, sy_end = int(sh * 0.07), int(sh * 0.68)
 
-    # Locate crisp static horizontal judgment bar in median bg near the bottom of note motion
-    j_lo = max(int(sh * 0.50), min(int(sh * 0.88), sy_end - int(sh * 0.06)))
-    j_hi = min(int(sh * 0.90), sy_end + int(sh * 0.06))
-    sy_judge = sy_end
+    # Locate crisp static horizontal judgment bar in median bg across the 54%..80% vertical band.
+    # Wider 19px local baseline + 0.35*row_luma ensures thick bright cyan judgment bars (luma ~220..245)
+    # beat thin dark metallic seams (luma ~85), while -0.85*row_std rejects discrete key buttons (std ~75)!
+    j_lo = int(sh * 0.54)
+    j_hi = min(int(sh * 0.80), max(j_lo + 10, sy_end + int(sh * 0.05)))
+    sy_judge = min(sy_end, int(sh * 0.78))
     if j_hi > j_lo + 4:
         strip_bg = bg[j_lo:j_hi, sx0 + 4 : max(sx0 + 6, sx1 - 4)].astype(np.float32)
         row_luma = strip_bg.mean(axis=(1, 2))
         row_std = strip_bg.mean(axis=2).std(axis=1)
-        kern = np.ones(9, dtype=np.float32) / 9.0
+        kern = np.ones(19, dtype=np.float32) / 19.0
         local_avg = np.convolve(row_luma, kern, mode="same")
-        score_j = (row_luma - local_avg) - 0.15 * row_std
+        score_j = (row_luma - local_avg) + 0.35 * row_luma - 0.85 * row_std
         sy_judge = j_lo + int(np.argmax(score_j))
 
     # Convert back to full pixel coordinates (sy0 slightly below top gear border)
@@ -698,19 +735,26 @@ def extract_chart_from_video(
     near_bg_all = np.zeros(T, dtype=np.float32)
     dark_diff_all = np.zeros(T, dtype=np.float32)
     note_wall_frac = np.zeros(T, dtype=np.float32)
+    # Measure gameplay vs loading/result strictly on the upper 65% of the highway
+    # so active-play MAX 100% text / circular hit explosions near y_judge never false-trim real gameplay!
+    y_trim_hi = max(40, int(round(Y * 0.65)))
     for k in lane_keys:
         arr = lanes_arr[k]
         bg = np.median(arr[bg_slice_idx], axis=0)
         lane_bgs[k] = bg
-        diff = np.max(np.abs(arr - bg[None, :, :]), axis=2)
+        arr_u = arr[:, :y_trim_hi, :]
+        bg_u = bg[:y_trim_hi, :]
+        diff = np.max(np.abs(arr_u - bg_u[None, :, :]), axis=2)
         frac_diff_all += (diff > 45.0).mean(axis=1) / float(main_count)
         near_bg_all += (diff < 18.0).mean(axis=1) / float(main_count)
         # During gameplay, notes are brighter than dark gear bg; result/fade/menu makes bg pixels darker!
-        luma_d = arr.mean(axis=2) - bg.mean(axis=1)[None, :]
+        luma_d = arr_u.mean(axis=2) - bg_u.mean(axis=1)[None, :]
         dark_diff_all += (luma_d < -15.0).mean(axis=1) / float(main_count)
         # Track vivid green Side (SL+SR) or crimson/magenta 8B Trigger (TL+TR) full-screen long-note walls
         # so multi-second ending/mid-song walls are never mistaken for loading/result screens!
-        b_c, g_c, r_c = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
+        # (Mid-song white/gold main-lane LN walls are bridged cleanly by bridge_gap=4.5s without letting
+        # bright white song-loading jackets at the start/end bypass auto_trim!)
+        b_c, g_c, r_c = arr_u[:, :, 0], arr_u[:, :, 1], arr_u[:, :, 2]
         is_g_wall = (g_c > 145.0) & (g_c > b_c + 8.0) & (r_c < 100.0) & ((g_c - r_c) > 75.0)
         is_r_wall = (mode == "8B") & (r_c > 125.0) & (g_c < 110.0) & ((r_c - g_c) > 65.0) & ((r_c - b_c) > 15.0)
         note_wall_frac += (is_g_wall | is_r_wall).mean(axis=1) / float(main_count)
@@ -723,11 +767,13 @@ def extract_chart_from_video(
     sust_high = np.convolve(high_frac, np.ones(sust_win, dtype=np.float32) / float(sust_win), mode="same") > 0.80
     low_bg = ((near_bg_all < 0.25) & (note_wall_frac < 0.35)).astype(np.float32)
     sust_low_bg = np.convolve(low_bg, np.ones(sust_win, dtype=np.float32) / float(sust_win), mode="same") > 0.70
-    is_gameplay = ((dark_diff_all <= 0.12) & (~sust_high) & (~sust_low_bg)) | (note_wall_frac >= 0.40)
-    # Bridge brief <= 2.2s full-screen long-note / side-track walls inside gameplay (never bridges intro/outro!)
+    dark_high = (dark_diff_all > 0.25).astype(np.float32)
+    sust_dark = np.convolve(dark_high, np.ones(sust_win, dtype=np.float32) / float(sust_win), mode="same") > 0.70
+    is_gameplay = ((~sust_dark) & (~sust_high) & (~sust_low_bg)) | (note_wall_frac >= 0.40)
+    # Bridge brief <= 4.5s full-screen long-note walls / BGA flashes inside gameplay (never bridges intro/outro!)
     gp_runs = _find_runs_1d(is_gameplay, min_len=max(10, int(round(fps * 1.0))))
     merged_gp: List[Tuple[int, int]] = []
-    bridge_gap = max(12, int(round(fps * 2.2)))
+    bridge_gap = max(12, int(round(fps * 4.5)))
     for s, e in gp_runs:
         if merged_gp and (s - merged_gp[-1][1]) <= bridge_gap:
             merged_gp[-1] = (merged_gp[-1][0], e)
@@ -825,6 +871,39 @@ def extract_chart_from_video(
             masks_trig[trig_name] = mt
             diffs_trig[trig_name] = diff_tr
 
+    # 2b. Auto-detect bottom hit-effect / MAX 100% / keybeam clutter zone in active-play videos:
+    # In clean recordings, per-row activity stays flat (~1.0x upper highway) all the way to y_judge.
+    # In active-play videos with big hit explosions & judgment text, bottom rows surge to >2.15x upper activity.
+    # Clipping masks above the explosion zone lets notes track cleanly across the upper highway while still
+    # projecting hit & tail timestamps to the true y_judge_ds!
+    y_scan_lim = Y
+    fx_clip_active = False
+    if len(valid_u) >= 16:
+        sample_u = valid_u[:: max(1, len(valid_u) // 120)]
+        row_act = np.mean([(diffs_main[k][sample_u] > 45.0).mean(axis=0) for k in lane_keys], axis=0)
+        up_a, up_b = int(Y * 0.08), max(int(Y * 0.08) + 12, int(Y * 0.52))
+        base_act = float(np.median(row_act[up_a:up_b]))
+        kern_r = np.ones(9, dtype=np.float32) / 9.0
+        row_act_s = np.convolve(row_act.astype(np.float32), kern_r, mode="same")
+        surge_thr = max(0.30, base_act * 2.15)
+        y_j_i = min(Y - 1, max(up_b + 10, int(round(y_judge_ds))))
+        bot_band = row_act_s[max(up_b, y_j_i - 28) : max(up_b + 1, y_j_i - 3)]
+        if len(bot_band) >= 6 and float(bot_band.mean()) > surge_thr:
+            # Walk upward from y_judge to find where the contiguous hit-effect surge begins
+            y_fx_top = y_j_i - 4
+            while y_fx_top > int(Y * 0.50) and float(row_act_s[y_fx_top - 1]) > max(0.24, base_act * 1.75):
+                y_fx_top -= 1
+            if y_fx_top < y_j_i - 18:
+                # Extra 6% upward margin clears floating judgment text ("MAX 100%") sitting right above hit explosions
+                y_scan_lim = max(int(Y * 0.48), y_fx_top - max(12, int(round(Y * 0.06))))
+                fx_clip_active = True
+                for k in lane_keys:
+                    masks_main[k][:, y_scan_lim:] = False
+                for k in masks_side:
+                    masks_side[k][:, y_scan_lim:] = False
+                for k in masks_trig:
+                    masks_trig[k][:, y_scan_lim:] = False
+
     # Pre-extract 1D runs with sub-pixel edge interpolation for all frames
     min_run_px = max(4, int(round(Y * 0.01)))
     runs_main = {
@@ -873,10 +952,10 @@ def extract_chart_from_video(
                 if not r1 or not r2:
                     continue
                 for _yt1, yb1, _yt1f, yb1f in r1:
-                    if yb1 >= Y - 8:
+                    if yb1 >= y_scan_lim - 8:
                         continue
                     for _yt2, yb2, _yt2f, yb2f in r2:
-                        if yb2 >= Y - 8:
+                        if yb2 >= y_scan_lim - 8:
                             continue
                         dy = float(yb2f - yb1f)
                         if 0.20 * v_nom * dt <= dy <= 2.6 * v_nom * dt:
@@ -899,10 +978,10 @@ def extract_chart_from_video(
             if not r1 or not r2:
                 continue
             for _yt1, yb1, _yt1f, yb1f in r1:
-                if yb1 > Y - v_nom * span * 0.85:
+                if yb1 > y_scan_lim - v_nom * span * 0.85:
                     continue
                 for _yt2, yb2, _yt2f, yb2f in r2:
-                    if yb2 >= Y - 8:
+                    if yb2 >= y_scan_lim - 8:
                         continue
                     v_cand = (yb2f - yb1f) / float(span)
                     if 0.25 * v_nom <= v_cand <= 3.0 * v_nom:
@@ -944,10 +1023,10 @@ def extract_chart_from_video(
             if not r1 or not r2:
                 continue
             for _yt1, yb1, _yt1f, yb1f in r1:
-                if not (6 < yb1 < Y - 8):
+                if not (6 < yb1 < y_scan_lim - 8):
                     continue
                 for _yt2, yb2, _yt2f, yb2f in r2:
-                    if not (6 < yb2 < Y - 8):
+                    if not (6 < yb2 < y_scan_lim - 8):
                         continue
                     dy = yb2f - yb1f
                     if 0.22 * v_global <= dy <= 3.5 * v_global:
@@ -961,7 +1040,7 @@ def extract_chart_from_video(
                 if len(in_c) > best_c:
                     best_c = len(in_c)
                     best_v = float(np.median(in_c))
-            if best_c >= 2 or (best_c == 1 and abs(best_v - v_global) < 0.75 * v_global):
+            if best_c >= 2 or (best_c == 1 and abs(best_v - v_global) < (0.35 if fx_clip_active else 0.75) * v_global):
                 dy_exact[t] = best_v
 
     valid_dy = ~np.isnan(dy_exact)
@@ -1071,8 +1150,8 @@ def extract_chart_from_video(
         active: List[Dict[str, Any]] = []
         finished: List[Dict[str, Any]] = []
         prev_u = int(unique_ts[0])
-        # Notes clip/disappear right at the judgment line (y_judge_ds), which sits ~12px above crop bottom Y!
-        y_bot_clip = min(float(Y - 6), float(y_judge_ds) - 3.0)
+        # Notes clip/disappear right at the judgment line (or above active-play hit-effect zone y_scan_lim)
+        y_bot_clip = min(float(y_scan_lim - 4), float(y_judge_ds) - 3.0)
 
         for u_idx, t_val in enumerate(unique_ts):
             t = int(t_val)
@@ -1159,7 +1238,29 @@ def extract_chart_from_video(
 
         finished.extend(active)
 
-        all_h = [float(np.median(tr["heights"])) for tr in finished if len(tr["obs_bot"]) >= 3 and tr["heights"]]
+        # Pre-filter to genuine downward-moving note tracks BEFORE estimating tap_h so stationary UI
+        # overlays (e.g. center-lane COMBO digits) never collapse tap_h and turn taps into fake longs!
+        min_obs = 4
+        min_last_y = min(Y * 0.55, y_bot_clip - Y * 0.14)
+        valid_tracks: List[Dict[str, Any]] = []
+        for tr in finished:
+            obs_b = tr["obs_bot"]
+            if len(obs_b) < min_obs:
+                continue
+            if obs_b[-1][1] < min_last_y:
+                continue
+            # Real falling notes always start in the upper highway and travel downward at note speed;
+            # rejects static countdown key guides ("A S D/L ; '", "LEFT/RIGHT Shift") & COMBO digits!
+            y_travel = float(obs_b[-1][1] - obs_b[0][1])
+            dt_tr = max(1.0, float(obs_b[-1][0] - obs_b[0][0]))
+            v_tr = y_travel / dt_tr
+            if y_travel < Y * 0.18 or obs_b[0][1] > Y * 0.62:
+                continue
+            if v_tr < max(1.5, 0.15 * v_global) or v_tr > max(55.0, 2.6 * v_global):
+                continue
+            valid_tracks.append(tr)
+
+        all_h = [float(np.median(tr["heights"])) for tr in valid_tracks if len(tr["heights"]) >= 3]
         if role == "main" and all_h:
             tap_h = float(np.percentile(all_h, 25))
             shared_tap_h.append(tap_h)
@@ -1169,22 +1270,8 @@ def extract_chart_from_video(
             tap_h = float(np.percentile(all_h, 25)) if all_h else max(10.0, Y * 0.05)
 
         out: List[Dict[str, Any]] = []
-        min_obs = 4
-        for tr in finished:
+        for tr in valid_tracks:
             obs_b = tr["obs_bot"]
-            if len(obs_b) < min_obs:
-                continue
-            if obs_b[-1][1] < Y * 0.55:
-                continue
-            # Real falling notes always start in the upper highway and travel downward at note speed;
-            # rejects static countdown key guides ("A S D/L ; '", "LEFT/RIGHT Shift") & gear slide-in sweeps!
-            y_travel = float(obs_b[-1][1] - obs_b[0][1])
-            dt_tr = max(1.0, float(obs_b[-1][0] - obs_b[0][0]))
-            v_tr = y_travel / dt_tr
-            if y_travel < Y * 0.18 or obs_b[0][1] > Y * 0.62:
-                continue
-            if v_tr < max(1.5, 0.15 * v_global) or v_tr > max(55.0, 2.6 * v_global):
-                continue
 
             if use_scroll_tape:
                 tb_idx = np.array([int(p[0]) for p in obs_b], dtype=np.int64)
@@ -1230,10 +1317,11 @@ def extract_chart_from_video(
             med_h = float(np.median(tr["heights"])) if tr["heights"] else float(tr["max_vis_h"])
             max_h = float(tr["max_vis_h"])
             obs_t = tr["obs_top"]
-            # Genuine long note: visible body taller than 1.28x main tap height (works even for full-screen LNs!)
-            # OR tail persisting >= 4 frames past head.
+            # Genuine long note: visible body taller than 1.28x main tap height (immune to 1-frame COMBO
+            # overlap when >=4 height samples exist; fallback to max_h for full-screen LNs) OR tail persisting >=4 frames.
             tail_lag = (obs_t[-1][0] - obs_b[-1][0]) if obs_t else 0
-            is_long = (med_h > tap_h * 1.28) or (max_h > tap_h * 1.45) or (len(obs_t) >= min_obs and tail_lag >= 4)
+            tall_by_max = (max_h > tap_h * 1.45) if (len(tr["heights"]) < 4 or not fx_clip_active) else (max_h > tap_h * 2.40)
+            is_long = (med_h > tap_h * 1.28) or tall_by_max or (len(obs_t) >= min_obs and tail_lag >= 4)
             end_ms = t_hit_ms
             if is_long:
                 if len(obs_t) >= 2:
@@ -1251,7 +1339,12 @@ def extract_chart_from_video(
                         yt = np.array([p[1] for p in obs_t], dtype=np.float64)
                         v_end = local_velocity_at(float(obs_t[-1][0]))
                         t_end_fr = float(np.median(tt + (y_judge_ds - yt) / max(1.0, v_end)))
-                    end_ms = round(max(t_hit_ms + 75.0, t_end_fr * (1000.0 / fps)), 2)
+                    raw_end_ms = t_end_fr * (1000.0 / fps)
+                    # Reject false long notes caused by brief 1-frame UI overlay overlap (measured top edge ≈ tap head!)
+                    if fx_clip_active and (raw_end_ms - t_hit_ms) < 55.0 and med_h <= tap_h * 1.45:
+                        is_long = False
+                    else:
+                        end_ms = round(max(t_hit_ms + 75.0, raw_end_ms), 2)
                 else:
                     est_dur = (max(max_h - tap_h, tap_h) / max(1.0, v_use)) * (1000.0 / fps)
                     end_ms = round(t_hit_ms + max(75.0, est_dur), 2)

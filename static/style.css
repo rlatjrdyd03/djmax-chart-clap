@@ -1272,3 +1272,66 @@ input[type="checkbox"] {
   color: #ffb0b0;
   border-color: #8c4040;
 }
+
+/* YouTube Link Modal */
+.modal-youtube {
+  max-width: 560px;
+}
+
+.yt-modal-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.yt-desc {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-dim);
+  line-height: 1.5;
+}
+
+.yt-input-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.yt-url-input {
+  flex: 1;
+  min-width: 0;
+  height: 32px;
+  padding: 0 10px;
+  background: var(--bg-input);
+  border: 1px solid var(--border-strong);
+  border-radius: 2px;
+  color: var(--text);
+  font-size: 12.5px;
+  font-family: var(--mono);
+}
+
+.yt-url-input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.yt-opt-row {
+  margin-top: -2px;
+}
+
+.yt-status-box {
+  padding: 8px 10px;
+  border-radius: 2px;
+  background: var(--bg-panel-2);
+  border: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--text);
+  font-family: var(--mono);
+  word-break: break-word;
+}
+
+.yt-status-box.error {
+  border-color: #7c3535;
+  background: #2b1717;
+  color: #f49b9b;
+}

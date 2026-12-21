@@ -135,6 +135,115 @@ async def api_video_probe(request: Request) -> JSONResponse:
     return JSONResponse({"ok": True, **probe})
 
 
+def _download_youtube_to_workspace(raw_url: str, fallback_mode: str = "4B") -> Dict[str, Any]:
+    url = (raw_url or "").strip()
+    if not url:
+        raise ValueError("유튜브 링크를 입력해 주세요.")
+    parsed_u = urllib.parse.urlparse(url)
+    host = (parsed_u.hostname or "").lower()
+    allowed_hosts = ("youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be", "music.youtube.com")
+    if parsed_u.scheme not in ("http", "https") or host not in allowed_hosts:
+        raise ValueError("유효한 유튜브(youtube.com / youtu.be) 링크만 지원합니다.")
+
+    try:
+        import yt_dlp  # type: ignore
+    except ImportError as exc:
+        raise RuntimeError("yt-dlp 패키지가 설치되어 있지 않습니다. 터미널에서 `pip install yt-dlp`를 실행해 주세요.") from exc
+
+    import imageio_ffmpeg
+
+    ts = int(time.time() * 1000)
+    out_stem = f"source_media_{ts}"
+    out_tmpl = str(WORK_DIR / f"{out_stem}.%(ext)s")
+    ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+
+    ydl_opts: Dict[str, Any] = {
+        # Prefer H.264 (avc1) up to 1080p for instant HTML5 seeking & 3x faster OpenCV decoding,
+        # merged with M4A audio so playback & [영상+클랩 MP4] export work seamlessly.
+        "format": (
+            "bestvideo[vcodec^=avc1][height<=1080]+bestaudio[ext=m4a]/"
+            "bestvideo[ext=mp4][height<=1080]+bestaudio[ext=m4a]/"
+            "bestvideo[height<=1080]+bestaudio/"
+            "best[ext=mp4][height<=1080]/best"
+        ),
+        "merge_output_format": "mp4",
+        "outtmpl": out_tmpl,
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+        "ffmpeg_location": ffmpeg_exe,
+        "retries": 3,
+    }
+
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        ydl_info = ydl.extract_info(url, download=True)
+
+    if not isinstance(ydl_info, dict):
+        raise RuntimeError("유튜브 영상 정보를 가져오지 못했습니다.")
+
+    dest = WORK_DIR / f"{out_stem}.mp4"
+    if not dest.exists():
+        cands = [
+            p for p in WORK_DIR.glob(f"{out_stem}.*")
+            if p.suffix.lower() in (".mp4", ".mkv", ".webm", ".mov") and not p.name.endswith(".part")
+        ]
+        if not cands:
+            raise RuntimeError("다운로드된 영상 파일을 찾지 못했습니다.")
+        dest = max(cands, key=lambda p: p.stat().st_size)
+
+    raw_title = str(ydl_info.get("title") or "youtube_video").strip()
+    m_mode = re.search(r"(?:^|[\s\[\(\-_])([4568])\s*[bBkK](?:$|[\s\]\)\-_])", raw_title)
+    detected_mode = f"{m_mode.group(1)}B" if m_mode else None
+    use_mode = detected_mode or fallback_mode
+
+    # Clean common channel/game prefixes from title for tidy export filenames
+    clean_title = re.sub(r"^\s*\[[^\]]*DJMAX[^\]]*\]\s*", "", raw_title, flags=re.IGNORECASE)
+    clean_title = re.sub(r"^\s*DJMAX\s*[|:\-]\s*", "", clean_title, flags=re.IGNORECASE)
+    clean_title = "".join(c for c in clean_title if c not in '\\/:*?"<>|').strip()
+    clean_title = " ".join(clean_title.split())[:80] or "youtube_video"
+
+    probe = auto_detect_gear_roi(dest, use_mode)
+    return {
+        "dest": dest,
+        "title": clean_title,
+        "raw_title": raw_title,
+        "detected_mode": detected_mode,
+        "probe": probe,
+    }
+
+
+@app.post("/api/import-youtube")
+async def api_import_youtube(request: Request) -> JSONResponse:
+    """Download a YouTube gameplay video via yt-dlp into workspace and auto-detect gear ROI."""
+    body = await request.json()
+    raw_url = str(body.get("url") or "").strip()
+    mode = str(body.get("mode") or "4B").upper()
+    if mode not in ("4B", "5B", "6B", "8B"):
+        mode = "4B"
+
+    try:
+        res = await asyncio.to_thread(_download_youtube_to_workspace, raw_url, mode)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        msg = str(exc).strip() or "유튜브 영상을 불러오지 못했습니다."
+        raise HTTPException(status_code=500, detail=f"유튜브 다운로드 실패: {msg}") from exc
+
+    dest: Path = res["dest"]
+    STATE["source_media_path"] = str(dest)
+    return JSONResponse({
+        "ok": True,
+        "kind": "source_media",
+        "is_video": True,
+        "filename": f"{res['title']}{dest.suffix}",
+        "title": res["title"],
+        "raw_title": res["raw_title"],
+        "detected_mode": res["detected_mode"],
+        "url": f"/workspace/{dest.name}",
+        **res["probe"],
+    })
+
+
 @app.post("/api/video/extract")
 async def api_video_extract(request: Request) -> JSONResponse:
     body = await request.json()

@@ -184,6 +184,14 @@
     inputGameplayVideo: document.getElementById("inputGameplayVideo"),
     inputChartImage: document.getElementById("inputChartImage"),
 
+    btnOpenYoutube: document.getElementById("btnOpenYoutube"),
+    youtubeModal: document.getElementById("youtubeModal"),
+    btnCloseYoutube: document.getElementById("btnCloseYoutube"),
+    inputYoutubeUrl: document.getElementById("inputYoutubeUrl"),
+    btnSubmitYoutube: document.getElementById("btnSubmitYoutube"),
+    chkYtAutoExtract: document.getElementById("chkYtAutoExtract"),
+    lblYtStatus: document.getElementById("lblYtStatus"),
+
     btnExpOverlay: document.getElementById("btnExpOverlay"),
     btnExpPlanePng: document.getElementById("btnExpPlanePng"),
     btnSaveJson: document.getElementById("btnSaveJson"),
@@ -1595,6 +1603,34 @@
     seekToFirstNotePreview();
   }
 
+  async function applyLoadedGameplayVideo(info, displayName) {
+    state.hasSourceMedia = true;
+    state.videoMeta = info;
+    state.videoRoi = info.roi || {
+      x0: Math.round((info.width || 1920) * 0.35),
+      y0: Math.round((info.height || 1080) * 0.08),
+      x1: Math.round((info.width || 1920) * 0.65),
+      y_judge: Math.round((info.height || 1080) * 0.72),
+    };
+    el.videoPlayer.src = info.url;
+    el.videoPlayer.volume = state.musicGain;
+    el.numVidStartSec.value = "";
+    el.numVidEndSec.value = "";
+    el.lblVideoInfo.textContent = `${displayName} (${info.width}×${info.height} · ${info.fps}fps · ${info.duration_sec}s)`;
+    syncContextualPanels();
+    switchTab("video");
+
+    await new Promise((r) => {
+      el.videoPlayer.onloadedmetadata = r;
+      el.videoPlayer.onerror = r;
+    });
+    // Jump to ~18% into video so falling notes are immediately visible for ROI check!
+    const previewSec = Math.min(20, (el.videoPlayer.duration || 10) * 0.18);
+    seekToMs(previewSec * 1000, false);
+    const detTxt = info.auto_detected ? "기어·판정선 자동 탐지 완료" : "기본 기어 박스 배치됨 (드래그로 맞춰주세요)";
+    setStatus(`${detTxt} — 영역 확인 후 [채보·클랩 추출] 버튼을 누르세요.`);
+  }
+
   async function uploadGameplayVideoFile(file) {
     pausePlayback();
     setStatus(`플레이 영상 로드 및 기어 영역 자동 탐지 중: ${file.name} (용량에 따라 수 초 소요)...`);
@@ -1614,32 +1650,65 @@
       setStatus(`영상 로드 오류: ${info.detail || "알 수 없는 오류"}`);
       return;
     }
+    await applyLoadedGameplayVideo(info, file.name);
+  }
 
-    state.hasSourceMedia = true;
-    state.videoMeta = info;
-    state.videoRoi = info.roi || {
-      x0: Math.round((info.width || 1920) * 0.35),
-      y0: Math.round((info.height || 1080) * 0.08),
-      x1: Math.round((info.width || 1920) * 0.65),
-      y_judge: Math.round((info.height || 1080) * 0.72),
-    };
-    el.videoPlayer.src = info.url;
-    el.videoPlayer.volume = state.musicGain;
-    el.numVidStartSec.value = "";
-    el.numVidEndSec.value = "";
-    el.lblVideoInfo.textContent = `${file.name} (${info.width}×${info.height} · ${info.fps}fps · ${info.duration_sec}s)`;
-    syncContextualPanels();
-    switchTab("video");
+  async function importYoutubeVideo() {
+    const rawUrl = (el.inputYoutubeUrl.value || "").trim();
+    if (!rawUrl) {
+      el.lblYtStatus.hidden = false;
+      el.lblYtStatus.classList.add("error");
+      el.lblYtStatus.textContent = "유튜브 링크를 입력해 주세요.";
+      el.inputYoutubeUrl.focus();
+      return;
+    }
+    pausePlayback();
+    el.btnSubmitYoutube.disabled = true;
+    el.inputYoutubeUrl.disabled = true;
+    el.lblYtStatus.hidden = false;
+    el.lblYtStatus.classList.remove("error");
+    const t0 = performance.now();
+    const timer = setInterval(() => {
+      const sec = ((performance.now() - t0) / 1000).toFixed(1);
+      el.lblYtStatus.textContent = `유튜브 영상 다운로드 및 기어 자동 탐지 중... (${sec}s)`;
+    }, 200);
+    el.lblYtStatus.textContent = "유튜브 영상 다운로드 및 기어 자동 탐지 중...";
+    setStatus("유튜브 영상 다운로드 중...");
 
-    await new Promise((r) => {
-      el.videoPlayer.onloadedmetadata = r;
-      el.videoPlayer.onerror = r;
-    });
-    // Jump to 20% into video so falling notes are immediately visible for ROI check!
-    const previewSec = Math.min(20, (el.videoPlayer.duration || 10) * 0.18);
-    seekToMs(previewSec * 1000, false);
-    const detTxt = info.auto_detected ? "기어·판정선 자동 탐지 완료" : "기본 기어 박스 배치됨 (드래그로 맞춰주세요)";
-    setStatus(`${detTxt} — 영역 확인 후 [영상에서 채보·클랩 추출] 버튼을 누르세요.`);
+    try {
+      const res = await fetch("/api/import-youtube", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url: rawUrl, mode: state.mode }),
+      });
+      const info = await res.json();
+      if (!res.ok) throw new Error(info.detail || "다운로드 실패");
+
+      if (info.detected_mode) {
+        state.mode = info.detected_mode;
+        el.modeBtns.forEach((b) => b.classList.toggle("active", b.dataset.mode === state.mode));
+      }
+      if (info.title) {
+        el.inputExportTitle.value = info.title;
+      }
+
+      const autoExtract = !!(el.chkYtAutoExtract && el.chkYtAutoExtract.checked);
+      el.youtubeModal.hidden = true;
+      el.lblYtStatus.hidden = true;
+      await applyLoadedGameplayVideo(info, info.title || info.filename || "youtube.mp4");
+      if (autoExtract) {
+        await extractChartFromLoadedVideo();
+      }
+    } catch (err) {
+      el.lblYtStatus.hidden = false;
+      el.lblYtStatus.classList.add("error");
+      el.lblYtStatus.textContent = err.message;
+      setStatus(`유튜브 오류: ${err.message}`);
+    } finally {
+      clearInterval(timer);
+      el.btnSubmitYoutube.disabled = false;
+      el.inputYoutubeUrl.disabled = false;
+    }
   }
 
   async function autoDetectVideoRoi() {
@@ -2127,8 +2196,34 @@
       if (e.key === "Escape") {
         if (!el.guideModal.hidden) el.guideModal.hidden = true;
         if (el.libraryModal && !el.libraryModal.hidden) el.libraryModal.hidden = true;
+        if (el.youtubeModal && !el.youtubeModal.hidden && !el.btnSubmitYoutube.disabled) el.youtubeModal.hidden = true;
       }
     });
+
+    if (el.btnOpenYoutube && el.youtubeModal) {
+      el.btnOpenYoutube.addEventListener("click", () => {
+        el.youtubeModal.hidden = false;
+        el.lblYtStatus.hidden = true;
+        el.lblYtStatus.classList.remove("error");
+        setTimeout(() => {
+          el.inputYoutubeUrl.focus();
+          el.inputYoutubeUrl.select();
+        }, 30);
+      });
+      el.btnCloseYoutube.addEventListener("click", () => {
+        if (!el.btnSubmitYoutube.disabled) el.youtubeModal.hidden = true;
+      });
+      el.youtubeModal.addEventListener("mousedown", (e) => {
+        if (e.target === el.youtubeModal && !el.btnSubmitYoutube.disabled) el.youtubeModal.hidden = true;
+      });
+      el.btnSubmitYoutube.addEventListener("click", importYoutubeVideo);
+      el.inputYoutubeUrl.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          importYoutubeVideo();
+        }
+      });
+    }
 
     if (el.btnOpenLibrary && el.libraryModal) {
       el.btnOpenLibrary.addEventListener("click", async () => {
