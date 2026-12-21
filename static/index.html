@@ -388,20 +388,28 @@
         <button type="button" class="btn-xs" id="btnCloseGuide">닫기</button>
       </div>
       <div class="modal-body">
-        <h4>1. 플레이 영상(.mp4)에서 채보·클랩 자동 추출 (추천 · 외부 사이트 무의존)</h4>
+        <h4>1. 플레이 영상 / 유튜브 링크에서 채보·클랩 자동 추출 (추천)</h4>
         <ol>
-          <li>인게임에서 <strong>BGA 암전(어둡게) + 심플 노트/기어 스킨 + 이펙트 최소화</strong> 상태로 플레이(또는 노트를 치지 않고 흘려보내기)를 녹화합니다.</li>
-          <li>상단 <strong>4B / 5B / 6B / 8B</strong>를 고른 뒤 <strong>[플레이 영상 열기]</strong>로 MP4를 불러옵니다.</li>
+          <li>상단 <strong>4B / 5B / 6B / 8B</strong>를 고른 뒤 <strong>[플레이 영상 열기]</strong>로 녹화본(<code>.mp4</code>/<code>.mkv</code>/<code>.webm</code>)을 열거나, <strong>[유튜브 링크]</strong>에 영상 주소를 붙여넣습니다.</li>
           <li>기어 영역과 판정선이 자동으로 잡히며, 테두리나 판정선을 마우스로 드래그해 픽셀 단위로 미세 조정할 수 있습니다.</li>
-          <li><strong>[영상에서 채보·클랩 추출]</strong>을 누르면 단타·롱노트·사이드·변속이 자동 추출되고, 바로 <strong>영상 + 클랩 동시 재생</strong> 및 <strong>[영상+클랩 MP4] / [채보 MP4] / [WAV]</strong> 저장이 가능합니다.</li>
+          <li><strong>[채보·클랩 추출]</strong>을 누르면 단타·롱노트·사이드·8B 트리거·변속(SOFLAN)이 자동 추출되고, 바로 <strong>영상 + 클랩 동시 재생</strong> 및 <strong>[영상+클랩 MP4] / [채보 MP4] / [WAV] / [평면 PNG]</strong> 저장이 가능합니다.</li>
         </ol>
 
+        <h4>2. 권장 녹화 환경 (0.1~0.5ms 최고 정밀도 기준)</h4>
+        <ul>
+          <li><strong>녹화 도구</strong>: <strong>OBS Studio (게임 캡처)</strong> 권장 <em>(유튜브 720p/1080p 링크도 지원)</em></li>
+          <li><strong>해상도 · 프레임</strong>: <strong><code>1920×1080 (FHD)</code> 이상 · <code>60fps</code></strong> 권장 <em>(720p·30fps·창모드·21:9/32:9·16:10도 자동 지원)</em></li>
+          <li><strong>인게임 배속</strong>: <strong><code>4.0 ~ 6.5</code> (평소 플레이 배속)</strong> 권장 <em>(3.0 저배속도 동작하지만, 4.0 이상이 가장 정확)</em></li>
+          <li><strong>화면 · 스킨</strong>: <strong>BGA 어둡게(또는 끄기)</strong>, 과도한 키빔·히트 이펙트·높은 반투명 기어는 피할수록 정확도 상승</li>
+          <li><strong>녹화 구간</strong>: 앞뒤 로딩·결과 화면은 자동 트리밍되며, <strong>첫 노트 전 1~2초 여유</strong>를 두고 녹화하면 최적입니다.</li>
+        </ul>
+
         <div class="warn-box">
-          <strong>2. 평면 채보 PNG 캡처 시 주의 — 반드시 스크롤을 맨 위로!</strong>
+          <strong>3. 평면 채보 PNG 캡처 시 주의 — 반드시 스크롤을 맨 위로!</strong>
           <p>웹 페이지가 아래로 스크롤된 상태에서 캡처하면 상단의 <strong>고정 메뉴바</strong>가 채보 기둥 위쪽을 가려 오인식됩니다. 항상 <strong>스크롤 맨 위(Top)</strong>에서 <code>F12</code> → <code>Ctrl+Shift+C</code>로 채보 영역 선택 → <code>Ctrl+Shift+P</code> → <code>노드 스크린샷 캡처</code>로 저장하세요.</p>
         </div>
 
-        <h4>3. 단축키</h4>
+        <h4>4. 단축키</h4>
         <ul>
           <li><code>Space</code>: 재생 / 일시정지 &nbsp;·&nbsp; <code>← / →</code> 또는 마우스 휠: 1마디 이동 (<code>Shift</code>: 4마디)</li>
           <li><code>I</code> / <code>O</code> / <code>L</code>: 구간 반복 A 지정 / B 지정 / 반복 켜기·끄기</li>
