@@ -157,7 +157,13 @@ def _download_youtube_to_workspace(raw_url: str, fallback_mode: str = "4B") -> D
     out_tmpl = str(WORK_DIR / f"{out_stem}.%(ext)s")
     ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
 
-    ydl_opts: Dict[str, Any] = {
+    # Auto-enable any installed JS runtime (node/deno/bun) so yt-dlp solves YouTube n-challenges cleanly
+    js_runtimes: Dict[str, Any] = {}
+    for rt in ("node", "deno", "bun"):
+        if shutil.which(rt):
+            js_runtimes[rt] = {}
+
+    base_opts: Dict[str, Any] = {
         # Prefer H.264 (avc1) up to 1080p for instant HTML5 seeking & 3x faster OpenCV decoding,
         # merged with M4A audio so playback & [영상+클랩 MP4] export work seamlessly.
         "format": (
@@ -171,15 +177,38 @@ def _download_youtube_to_workspace(raw_url: str, fallback_mode: str = "4B") -> D
         "noplaylist": True,
         "quiet": True,
         "no_warnings": True,
+        "nocolor": True,
         "ffmpeg_location": ffmpeg_exe,
         "retries": 3,
     }
+    if js_runtimes:
+        base_opts["js_runtimes"] = js_runtimes
 
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        ydl_info = ydl.extract_info(url, download=True)
+    # Fallback strategies if YouTube returns HTTP 403 (e.g. PCs without Node/Deno or SABR throttling)
+    strategies: List[Dict[str, Any]] = [
+        {},
+        {"extractor_args": {"youtube": {"player_client": ["android_vr", "web"]}}},
+        {"extractor_args": {"youtube": {"player_client": ["tv", "web"]}}},
+    ]
 
-    if not isinstance(ydl_info, dict):
-        raise RuntimeError("유튜브 영상 정보를 가져오지 못했습니다.")
+    ydl_info = None
+    last_err: Optional[Exception] = None
+    for extra in strategies:
+        for stale in WORK_DIR.glob(f"{out_stem}.*"):
+            stale.unlink(missing_ok=True)
+        opts = {**base_opts, **extra}
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                ydl_info = ydl.extract_info(url, download=True)
+            last_err = None
+            break
+        except Exception as exc:
+            last_err = exc
+            continue
+
+    if last_err is not None or not isinstance(ydl_info, dict):
+        err_txt = re.sub(r"\x1b\[[0-9;]*m", "", str(last_err or "유튜브 영상 정보를 가져오지 못했습니다."))
+        raise RuntimeError(err_txt)
 
     dest = WORK_DIR / f"{out_stem}.mp4"
     if not dest.exists():
@@ -226,7 +255,7 @@ async def api_import_youtube(request: Request) -> JSONResponse:
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
-        msg = str(exc).strip() or "유튜브 영상을 불러오지 못했습니다."
+        msg = re.sub(r"\x1b\[[0-9;]*m", "", str(exc).strip()) or "유튜브 영상을 불러오지 못했습니다."
         raise HTTPException(status_code=500, detail=f"유튜브 다운로드 실패: {msg}") from exc
 
     dest: Path = res["dest"]
