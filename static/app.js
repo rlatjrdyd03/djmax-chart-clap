@@ -265,7 +265,6 @@
     chkVidShowRoi: document.getElementById("chkVidShowRoi"),
     btnAutoDetectRoi: document.getElementById("btnAutoDetectRoi"),
     btnExtractFromVideo: document.getElementById("btnExtractFromVideo"),
-    btnCloseVideo: document.getElementById("btnCloseVideo"),
     videoPlayer: document.getElementById("videoPlayer"),
     videoOverlayCanvas: document.getElementById("videoOverlayCanvas"),
 
@@ -2022,21 +2021,6 @@
     }
   }
 
-  function closeLoadedVideo() {
-    pausePlayback();
-    state.extractReqId++;
-    el.videoPlayer.removeAttribute("src");
-    el.videoPlayer.load();
-    state.hasSourceMedia = false;
-    state.isVideoChart = false;
-    state.videoMeta = null;
-    state.videoRoi = null;
-    syncContextualPanels();
-    if (state.activeTab === "video") switchTab("chart");
-    fetch("/api/source_media", { method: "DELETE" }).catch(() => {});
-    setStatus("플레이 영상을 닫았습니다.");
-  }
-
   async function fetchLibraryList() {
     try {
       const res = await fetch("/api/library");
@@ -2483,7 +2467,6 @@
     el.chkVidShowRoi.addEventListener("change", () => { state.showVideoRoi = el.chkVidShowRoi.checked; });
     el.btnAutoDetectRoi.addEventListener("click", autoDetectVideoRoi);
     el.btnExtractFromVideo.addEventListener("click", extractChartFromLoadedVideo);
-    el.btnCloseVideo.addEventListener("click", closeLoadedVideo);
 
     // Interactive Video Gear ROI Drag Handles (left/right/top/judgment-line/move)
     let roiDragMode = null;
