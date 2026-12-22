@@ -598,16 +598,35 @@ def quantize_measure_pos(
     best_score = 1e9
     best_num = 0
     best_den = 16
+    best_err_px = 1e9
+    best_err_m = 1.0
 
     for d in sorted(allowed_divs):
         k = int(round(raw_pos * d))
         q = float(k) / float(d)
-        err_px = abs(raw_pos - q) * measure_px
+        err_m = abs(raw_pos - q)
+        err_px = err_m * measure_px
         cost = err_px + complexity_cost_px.get(d, 1.5)
         if cost < best_score - 1e-6:
             best_score = cost
             best_num = k
             best_den = d
+            best_err_px = err_px
+            best_err_m = err_m
+
+    # If the note does not cleanly fit any standard 1/4..1/64 grid (e.g. 5/7-tuplets, 1/96+,
+    # intentional zures, or off-grid beats), classify as 192 ("Other / Non-64th") and keep raw_pos!
+    max_div = max(allowed_divs) if allowed_divs else 64
+    if best_err_m > (0.30 / float(max(64, max_div))) and best_err_px > 1.15:
+        carry = 0
+        q_pos = float(raw_pos)
+        if q_pos >= 1.0 - 1e-7:
+            carry = 1
+            q_pos = 0.0
+        elif q_pos < 0.0:
+            carry = -1
+            q_pos = max(0.0, 1.0 + q_pos)
+        return carry, round(q_pos, 6), 192
 
     g = math.gcd(abs(best_num), best_den)
     red_den = best_den // g if g > 0 else best_den

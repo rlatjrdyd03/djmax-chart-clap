@@ -1255,6 +1255,14 @@ def extract_chart_from_video(
                 ms[:trim_t0, :] = False
             if trim_t1 + 1 < T:
                 ms[trim_t1 + 1 :, :] = False
+            # Close thin horizontal gaps (white "SIDE TRACK" warning text strokes / hit-sparks)
+            # carved across Side Track bodies so long side tracks never split or truncate tails!
+            k_close_s = max(9, min(25, int(round(Y * 0.032)) | 1))
+            ms = cv2.morphologyEx(
+                ms.astype(np.uint8),
+                cv2.MORPH_CLOSE,
+                np.ones((1, k_close_s), dtype=np.uint8),
+            ).astype(bool)
             masks_side[side_name] = ms
             diffs_side[side_name] = diff
         if mode == "8B" and detect_trigger:
@@ -1614,9 +1622,14 @@ def extract_chart_from_video(
                         while d_j < T and dev_mask[d_j]:
                             d_j += 1
                         if (d_j - d_i) >= min_ramp_fr:
-                            r_a = max(0, d_i - 6)
-                            r_b = min(T, d_j + 6)
-                            v_pw[r_a:r_b] = np.maximum(0.5, v_dy_med[r_a:r_b])
+                            # Require dense REAL dy_exact measurements inside the span so empty
+                            # main-lane gaps (e.g. during solo Side Track walls) interpolated from
+                            # 1-2 noisy edge frames NEVER overwrite a clean constant-speed plateau!
+                            n_real_dy = int(ok_dy[d_i:d_j].sum())
+                            if n_real_dy >= min_ramp_fr and (n_real_dy / float(d_j - d_i)) >= 0.50:
+                                r_a = max(0, d_i - 6)
+                                r_b = min(T, d_j + 6)
+                                v_pw[r_a:r_b] = np.maximum(0.5, v_dy_med[r_a:r_b])
                         d_i = d_j
                 S_pw = np.concatenate(([0.0], np.cumsum(v_pw)))
                 S_pw_idx = np.arange(len(S_pw), dtype=np.float64)
@@ -1635,6 +1648,9 @@ def extract_chart_from_video(
         prev_u = int(unique_ts[0])
         # Notes clip/disappear right at the judgment line (or above active-play hit-effect zone y_scan_lim)
         y_bot_clip = min(float(y_scan_lim - 4), float(y_judge_ds) - 3.0)
+        # Side-track hit-sparks rise ~14% of gear height above y_judge, clipping yb while held;
+        # freeze obs_bot once a track's head enters the hit-spark zone so held sparks never drag t_hit late!
+        y_head_lim = min(y_bot_clip, float(Y) * 0.85) if role == "side" else y_bot_clip
 
         for u_idx, t_val in enumerate(unique_ts):
             t = int(t_val)
@@ -1647,7 +1663,7 @@ def extract_chart_from_video(
             for tr in active:
                 age = t - tr["last_t"]
                 u_age = u_idx - tr["last_u_idx"]
-                is_full_span = (tr["last_yt"] <= 6 and tr["last_yb"] >= y_bot_clip - 6.0)
+                is_full_span = (tr["last_yt"] <= 6 and (tr["head_done"] or tr["last_yb"] >= y_head_lim - 6.0))
                 # Full-screen solid long notes look pixel-identical across frames, causing `is_dup`
                 # to skip many raw frames until the tail appears — use unique-frame age for those!
                 if (u_age > 4) or ((not is_full_span) and age > 4):
@@ -1665,9 +1681,9 @@ def extract_chart_from_video(
                 for j, (yt, yb, yt_f, yb_f) in enumerate(runs):
                     if used[j]:
                         continue
-                    if tr["last_yb"] < y_bot_clip - 2.0 and yb_f < y_bot_clip:
+                    if (not tr["head_done"]) and tr["last_yb"] < y_head_lim - 2.0 and yb_f < y_head_lim:
                         err = abs(yb_f - pred_yb)
-                    elif tr["last_yt"] <= 6 and (tr["last_yb"] >= y_bot_clip - 6.0 or pred_yb >= y_bot_clip - 4.0) and yb_f >= y_bot_clip - 4.0:
+                    elif tr["last_yt"] <= 6 and (tr["head_done"] or tr["last_yb"] >= y_head_lim - 6.0 or pred_yb >= y_head_lim - 4.0) and yb_f >= y_head_lim - 12.0:
                         # Long note spanning top-to-judgment-line (including head-crossing & post-dup tail entry!)
                         tail_lim = max(14.0, 2.5 * (v_tape if use_scroll_tape else v_global)) if is_full_span else max(14.0, 2.5 * pred_shift)
                         err = 0.0 if yt <= tail_lim else 1e9
@@ -1680,13 +1696,15 @@ def extract_chart_from_video(
                 if best_j >= 0:
                     yt, yb, yt_f, yb_f = runs[best_j]
                     used[best_j] = True
-                    if 6 < yb_f < y_bot_clip:
+                    if yb_f >= y_head_lim:
+                        tr["head_done"] = True
+                    if (not tr["head_done"]) and (6 < yb_f < y_head_lim):
                         tr["obs_bot"].append((t, yb_f))
                     if 6 < yt_f < y_bot_clip:
                         tr["obs_top"].append((t, yt_f))
                     vis_h = yb_f - yt_f + 1.0
                     tr["max_vis_h"] = max(tr["max_vis_h"], vis_h)
-                    if 6 < yt and yb_f < y_bot_clip:
+                    if 6 < yt and (not tr["head_done"]) and yb_f < y_head_lim:
                         tr["heights"].append(vis_h)
                     tr["last_t"] = t
                     tr["last_u_idx"] = u_idx
@@ -1707,11 +1725,13 @@ def extract_chart_from_video(
                     continue
                 if yt > Y * 0.72:
                     continue
+                head_done_init = (yb_f >= y_head_lim)
                 active.append({
-                    "obs_bot": [(t, yb_f)] if (6 < yb_f < y_bot_clip) else [],
+                    "obs_bot": [(t, yb_f)] if ((not head_done_init) and (6 < yb_f < y_head_lim)) else [],
                     "obs_top": [(t, yt_f)] if (6 < yt_f < y_bot_clip) else [],
-                    "heights": [yb_f - yt_f + 1.0] if (6 < yt and yb_f < y_bot_clip) else [],
+                    "heights": [yb_f - yt_f + 1.0] if ((not head_done_init) and 6 < yt and yb_f < y_head_lim) else [],
                     "max_vis_h": yb_f - yt_f + 1.0,
+                    "head_done": head_done_init,
                     "last_t": t,
                     "last_u_idx": u_idx,
                     "last_yt": yt_f,
@@ -2457,6 +2477,7 @@ def render_extracted_plane_chart_png(
         32: (58, 146, 240),
         48: (184, 201, 54),
         64: (68, 224, 146),
+        192: (176, 162, 154),
     }
 
     def _note_bgr(n: Dict[str, Any]) -> Tuple[int, int, int]:

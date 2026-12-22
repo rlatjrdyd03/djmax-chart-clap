@@ -35,6 +35,7 @@ SUBDIV_COLORS_BGR: Dict[int, Tuple[int, int, int]] = {
     32: (54, 136, 232),   # 1/32 Orange
     48: (184, 201, 54),   # 1/48 Cyan / Mint
     64: (68, 224, 146),   # 1/64 Lime Green
+    192: (176, 162, 154), # Other / Non-64th Gray
 }
 
 
@@ -923,19 +924,20 @@ def draw_analysis_chart_panel(
 
         if active_subdivs:
             finest = max(active_subdivs)
-            c_sub = SUBDIV_COLORS_BGR.get(finest, (200, 200, 200))
+            c_sub = SUBDIV_COLORS_BGR.get(finest, (176, 162, 154))
             cv2.rectangle(panel, (hud_x, 88), (hud_x + 88, 112), (28, 30, 35), -1)
             cv2.rectangle(panel, (hud_x, 88), (hud_x + 4, 112), c_sub, -1)
-            cv2.putText(panel, f"1/{finest} BEAT", (hud_x + 11, 105), cv2.FONT_HERSHEY_SIMPLEX, 0.40, c_sub, 1, cv2.LINE_AA)
+            sub_txt = "OTHER BEAT" if finest >= 192 else f"1/{finest} BEAT"
+            cv2.putText(panel, sub_txt, (hud_x + 11, 105), cv2.FONT_HERSHEY_SIMPLEX, 0.40, c_sub, 1, cv2.LINE_AA)
 
         if color_mode == "subdivision":
             ly = 144
             cv2.putText(panel, "BEAT GRID", (hud_x, ly), cv2.FONT_HERSHEY_SIMPLEX, 0.36, (118, 124, 135), 1, cv2.LINE_AA)
-            for idx_s, d in enumerate([4, 8, 12, 16, 24, 32, 48, 64]):
+            for idx_s, d in enumerate([4, 8, 12, 16, 24, 32, 48, 64, 192]):
                 ry = ly + 18 + idx_s * 19
                 sc = SUBDIV_COLORS_BGR[d]
                 cv2.rectangle(panel, (hud_x, ry - 8), (hud_x + 12, ry), sc, -1)
-                lbl = f"1/{d}" + (" (3T)" if d in (12, 24, 48) else "")
+                lbl = "Other" if d >= 192 else (f"1/{d}" + (" (3T)" if d in (12, 24, 48) else ""))
                 cv2.putText(panel, lbl, (hud_x + 18, ry), cv2.FONT_HERSHEY_SIMPLEX, 0.35, (175, 180, 190), 1, cv2.LINE_AA)
 
 

@@ -15,6 +15,7 @@
     32: "#e88836",
     48: "#36c9b8",
     64: "#92e044",
+    192: "#9aa2b0",
   };
 
   const LANE_LAYOUTS = {
@@ -428,13 +429,17 @@
       ? `변속 ${state.bpmChanges.length}구간`
       : "변속 추가";
 
-    const counts = { 4: 0, 8: 0, 12: 0, 16: 0, 24: 0, 32: 0, 48: 0, 64: 0 };
+    const counts = { 4: 0, 8: 0, 12: 0, 16: 0, 24: 0, 32: 0, 48: 0, 64: 0, 192: 0 };
     let sideCnt = 0;
     let trigCnt = 0;
     let longCnt = 0;
     for (const n of state.notes) {
       const d = n.subdivision || 16;
-      counts[d] = (counts[d] || 0) + 1;
+      if (Object.prototype.hasOwnProperty.call(counts, d)) {
+        counts[d]++;
+      } else {
+        counts[192]++;
+      }
       if (n.role === "side") sideCnt++;
       if (n.role === "trigger") trigCnt++;
       if (n.kind === "long") longCnt++;
@@ -448,8 +453,9 @@
       { label: "1/24 6연음", c: SUBDIV_COLORS[24], v: counts[24] },
       { label: "1/32 32비트", c: SUBDIV_COLORS[32], v: counts[32] },
       { label: "1/48 12연음", c: SUBDIV_COLORS[48], v: counts[48] },
-      { label: "1/64 64비트+", c: SUBDIV_COLORS[64], v: counts[64] },
-      { label: "롱노트", c: "#88909c", v: longCnt },
+      { label: "1/64 64비트", c: SUBDIV_COLORS[64], v: counts[64] },
+      { label: "기타 (1/64 외)", c: SUBDIV_COLORS[192], v: counts[192] },
+      { label: "롱노트", c: "#646c7a", v: longCnt },
       { label: state.mode === "8B" ? "사이드/트리거" : "사이드 트랙", c: state.mode === "8B" ? "#e83a3e" : "#34c6e2", v: sideCnt + trigCnt },
     ];
 
@@ -927,12 +933,12 @@
 
       if (activeSubs.length > 0) {
         const finest = Math.max(...activeSubs);
-        const sc = SUBDIV_COLORS[finest] || "#d4942a";
+        const sc = SUBDIV_COLORS[finest] || SUBDIV_COLORS[192];
         ctx.fillStyle = "#1c1f25";
         ctx.fillRect(hudX, 48, 92, 22);
         ctx.fillStyle = sc;
         ctx.fillRect(hudX, 48, 3, 22);
-        ctx.fillText(`1/${finest} BEAT`, hudX + 9, 63);
+        ctx.fillText(finest >= 192 ? "기타 BEAT" : `1/${finest} BEAT`, hudX + 9, 63);
       }
 
       if (state.colorMode === "subdivision") {
@@ -947,7 +953,8 @@
           [24, "1/24 6연음"],
           [32, "1/32"],
           [48, "1/48 12연음"],
-          [64, "1/64+"],
+          [64, "1/64"],
+          [192, "기타 (그 외)"],
         ];
         items.forEach(([d, txt], i) => {
           const ry = 110 + i * 19;
