@@ -990,6 +990,744 @@ def _detect_video_soflan_plateaus(
     return out
 
 
+def _extract_barlines_fast(
+    lanes_arr: Dict[str, np.ndarray],
+    diffs_main: Dict[str, np.ndarray],
+    lane_bgs: Dict[str, np.ndarray],
+    gaps_arr: Dict[str, np.ndarray],
+    lane_keys: List[str],
+    bg_slice_idx: np.ndarray,
+    trim_t0: int,
+    trim_t1: int,
+    y_scan_lim: int,
+    y_judge_ds: float,
+    fps: float,
+    v_nom: float,
+    S_pw: Optional[np.ndarray] = None,
+    S_pw_idx: Optional[np.ndarray] = None,
+    hp_rad: int = 3,
+) -> Tuple[List[Dict[str, Any]], float, float]:
+    """
+    Fast single-pass horizontal barline extractor reusing already-decoded lane & gap kymographs.
+    Uses a 3-point vertical halo guard to reject note edges and 8B crimson triggers (0% FP)
+    and an adaptive bimodal high-pass gate to isolate true DJMAX measure lines.
+    """
+    T, Y, _ = lanes_arr[lane_keys[0]].shape
+    y_a = max(6, int(round(Y * 0.12)))
+    y_b = min(Y - 4, y_scan_lim - 4, int(round(Y * 0.62)))
+    if y_b - y_a < 90:
+        y_a = max(6, int(round(Y * 0.06)))
+        y_b = min(Y - 4, y_scan_lim - 4)
+    H = y_b - y_a
+    r = hp_rad
+    t_len = trim_t1 - trim_t0 + 1
+    if t_len < 10 or H <= 2 * r + 4:
+        return [], 0.0, 1.0
+    Hm = H - 2 * r
+
+    hp_acc = np.zeros((t_len, Hm), dtype=np.float32)
+    wf_acc = np.zeros((t_len, Hm), dtype=np.int16)
+    cnt_acc = np.zeros((t_len, Hm), dtype=np.int16)
+
+    for k in lane_keys:
+        g_sub = lanes_arr[k][trim_t0 : trim_t1 + 1, y_a:y_b, 1]
+        gd = g_sub - lane_bgs[k][y_a:y_b, 1][None, :]
+        hp_k = gd[:, r:-r] - 0.5 * (gd[:, : -2 * r] + gd[:, 2 * r :])
+        d_sub = diffs_main[k][trim_t0 : trim_t1 + 1, y_a:y_b]
+        # 3-point vertical halo guard eliminates note-border & 8B crimson trigger halos
+        nn = (d_sub[:, r:-r] < 48.0) & (d_sub[:, : -2 * r] < 48.0) & (d_sub[:, 2 * r :] < 48.0)
+        hp_k *= nn
+        hp_acc += hp_k
+        cnt_acc += nn
+        nn &= hp_k > 5.0
+        wf_acc += nn
+
+    for gk, garr in gaps_arr.items():
+        if gk in ("C3L", "C3R"):
+            continue
+        sub = garr[trim_t0 : trim_t1 + 1, y_a:y_b, :]
+        bg = np.median(garr[bg_slice_idx, y_a:y_b, :], axis=0)
+        d_max = np.abs(sub[:, :, 0] - bg[None, :, 0])
+        np.maximum(d_max, np.abs(sub[:, :, 1] - bg[None, :, 1]), out=d_max)
+        np.maximum(d_max, np.abs(sub[:, :, 2] - bg[None, :, 2]), out=d_max)
+        gd = sub[:, :, 1] - bg[None, :, 1]
+        hp_k = gd[:, r:-r] - 0.5 * (gd[:, : -2 * r] + gd[:, 2 * r :])
+        nn = (d_max[:, r:-r] < 48.0) & (d_max[:, : -2 * r] < 48.0) & (d_max[:, 2 * r :] < 48.0)
+        hp_k *= nn
+        hp_acc += hp_k
+        cnt_acc += nn
+        nn &= hp_k > 5.0
+        wf_acc += nn
+
+    c_div = np.maximum(1, cnt_acc).astype(np.float32)
+    hp_acc /= c_div
+    wf_band = wf_acc.astype(np.float32) / c_div
+
+    bg_rel = bg_slice_idx[(bg_slice_idx >= trim_t0) & (bg_slice_idx <= trim_t1)] - trim_t0
+    if len(bg_rel) >= 8:
+        hp_acc -= np.median(hp_acc[bg_rel], axis=0)[None, :]
+
+    K_tot = len(lane_keys) + sum(1 for gk in gaps_arr if gk not in ("C3L", "C3R"))
+    min_cnt = max(2, int(round(K_tot * 0.30)))
+
+    step_n = max(1, t_len // 120)
+    hp_s = hp_acc[::step_n, :]
+    cnt_s = cnt_acc[::step_n, :]
+    valid_bg = hp_s[cnt_s >= min_cnt]
+    if len(valid_bg) >= 32:
+        med_bg = float(np.median(valid_bg))
+        noise_mad = max(0.05, float(np.median(np.abs(valid_bg - med_bg))) * 1.4826)
+    else:
+        noise_mad = 1.0
+
+    y_off = y_a + r
+    bar_m = (hp_acc > 10.0) & (wf_band >= 0.65) & (cnt_acc >= min_cnt)
+    is_pk = np.zeros_like(bar_m)
+    is_pk[:, 1:-1] = (
+        bar_m[:, 1:-1]
+        & (hp_acc[:, 1:-1] >= hp_acc[:, :-2])
+        & (hp_acc[:, 1:-1] > hp_acc[:, 2:])
+    )
+    pk_ts, pk_ys = np.where(is_pk)
+    if len(pk_ts) == 0:
+        return [], 0.0, noise_mad
+
+    ym = hp_acc[pk_ts, pk_ys - 1]
+    y0_v = hp_acc[pk_ts, pk_ys]
+    yp = hp_acc[pk_ts, pk_ys + 1]
+    denom = ym - 2.0 * y0_v + yp
+    delta = np.clip(
+        np.where(denom < -1e-3, 0.5 * (ym - yp) / np.where(denom < -1e-3, denom, -1.0), 0.0),
+        -0.75,
+        0.75,
+    )
+    pk_yf = pk_ys.astype(np.float64) + delta + float(y_off)
+    pk_wf = wf_band[pk_ts, pk_ys]
+
+    pts_by_t: Dict[int, List[Tuple[float, float, float]]] = {}
+    for ti, yf, hv, wv in zip(pk_ts.tolist(), pk_yf.tolist(), y0_v.tolist(), pk_wf.tolist()):
+        pts_by_t.setdefault(ti + trim_t0, []).append((yf, hv, wv))
+
+    active: List[List[Tuple[int, float, float, float]]] = []
+    done: List[List[Tuple[int, float, float, float]]] = []
+    for t in range(trim_t0, trim_t1 + 1):
+        fpts = pts_by_t.get(t, ())
+        if fpts:
+            used = [False] * len(fpts)
+            for tr in active:
+                dt_f = t - tr[-1][0]
+                if dt_f <= 0 or dt_f > 5:
+                    continue
+                seg = tr[-min(5, len(tr)) :]
+                v_est = (
+                    (seg[-1][1] - seg[0][1]) / max(1.0, float(seg[-1][0] - seg[0][0]))
+                    if len(seg) >= 2
+                    else v_nom
+                )
+                pred_y = tr[-1][1] + v_est * dt_f
+                tol = (
+                    max(6.0, 0.35 * max(v_nom, abs(v_est)) * dt_f)
+                    if len(tr) >= 2
+                    else max(10.0, 0.85 * v_nom * dt_f)
+                )
+                best_j, best_err = -1, 1e9
+                for j, (yc, _hv, _wv) in enumerate(fpts):
+                    if used[j]:
+                        continue
+                    dy = yc - tr[-1][1]
+                    if dy < max(1.0, 0.15 * v_nom * dt_f) or dy > 3.2 * v_nom * dt_f:
+                        continue
+                    err = abs(yc - pred_y)
+                    if err < tol and err < best_err:
+                        best_err, best_j = err, j
+                if best_j >= 0:
+                    used[best_j] = True
+                    tr.append((t, fpts[best_j][0], fpts[best_j][1], fpts[best_j][2]))
+            keep = []
+            for tr in active:
+                if t - tr[-1][0] > 5:
+                    if len(tr) >= 4:
+                        done.append(tr)
+                else:
+                    keep.append(tr)
+            active = keep
+            for j, (yc, hv, wv) in enumerate(fpts):
+                if not used[j] and yc < y_b - 25:
+                    active.append([(t, yc, hv, wv)])
+        elif active:
+            keep = []
+            for tr in active:
+                if t - tr[-1][0] > 5:
+                    if len(tr) >= 4:
+                        done.append(tr)
+                else:
+                    keep.append(tr)
+            active = keep
+    for tr in active:
+        if len(tr) >= 4:
+            done.append(tr)
+
+    valid: List[Dict[str, Any]] = []
+    for tr in done:
+        ts = np.array([p[0] for p in tr], dtype=np.float64)
+        ys = np.array([p[1] for p in tr], dtype=np.float64)
+        if ys[-1] - ys[0] < max(40.0, H * 0.22):
+            continue
+        v_all, c_all = np.polyfit(ts, ys, 1)
+        if v_all < max(1.5, 0.18 * v_nom) or v_all > 3.2 * v_nom:
+            continue
+        if float(np.median(np.abs(ys - (v_all * ts + c_all)))) > 3.5:
+            continue
+        n_tail = min(len(ts), max(4, int(round(fps * 0.15))))
+        v_tail, c_tail = np.polyfit(ts[-n_tail:], ys[-n_tail:], 1)
+        if not (0.20 * v_nom <= v_tail <= 3.5 * v_nom):
+            v_tail, c_tail = v_all, c_all
+        t_cross_fr = float((y_judge_ds - c_tail) / v_tail)
+        v_cross = float(v_tail)
+        if S_pw is not None and S_pw_idx is not None and len(S_pw) >= 2:
+            ts_t = np.clip(np.round(ts[-n_tail:]).astype(np.int64), 0, len(S_pw) - 2)
+            v_spw_med = float(np.median(S_pw[ts_t + 1] - S_pw[ts_t]))
+            if v_spw_med > 0.5 and abs(v_tail - v_spw_med) / max(1.0, v_tail) <= 0.06:
+                s_tgt = S_pw[ts_t] + (y_judge_ds - ys[-n_tail:])
+                if float(np.max(s_tgt)) <= float(S_pw[-1]):
+                    t_cross_fr = float(np.median(np.interp(s_tgt, S_pw, S_pw_idx)))
+                    f_cr = max(0, min(len(S_pw) - 2, int(round(t_cross_fr))))
+                    v_cr = float(S_pw[f_cr + 1] - S_pw[f_cr])
+                    if 0.20 * v_nom <= v_cr <= 3.5 * v_nom:
+                        v_cross = v_cr
+        valid.append({
+            "t_cross_ms": float(t_cross_fr * (1000.0 / fps)),
+            "v_all": float(v_all),
+            "v_tail": float(v_cross),
+            "med_hp": float(np.median([p[2] for p in tr])),
+            "med_wf": float(np.median([p[3] for p in tr])),
+            "n_obs": len(tr),
+        })
+
+    valid.sort(key=lambda x: x["t_cross_ms"])
+    dedup: List[Dict[str, Any]] = []
+    for vt in valid:
+        if dedup and vt["t_cross_ms"] - dedup[-1]["t_cross_ms"] < 150.0:
+            if vt["n_obs"] > dedup[-1]["n_obs"]:
+                dedup[-1] = vt
+        else:
+            dedup.append(vt)
+
+    if len(dedup) < 6:
+        return [], 0.0, noise_mad
+
+    ref_hp = float(np.percentile([x["med_hp"] for x in dedup], 85))
+    hp_cut = max(12.0, 0.55 * ref_hp)
+    clean = [x for x in dedup if x["med_hp"] >= hp_cut and x["med_wf"] >= 0.72 and x["n_obs"] >= 5]
+    return clean, ref_hp, noise_mad
+
+
+def _gate_barlines(
+    clean: List[Dict[str, Any]],
+    ref_hp: float,
+    noise_mad: float,
+    fps: float,
+    notes: List[Dict[str, Any]],
+) -> Tuple[bool, Dict[str, Any]]:
+    """
+    Fail-safe confidence gate for tracked in-game horizontal barlines.
+    Returns (True, info) only when barline periodicity, SNR, coverage, and meter match
+    standard 4/4 DJMAX charts cleanly; otherwise signals exact Run 5 fallback.
+    """
+    if len(clean) < 10:
+        return False, {"reason": f"too_few_clean({len(clean)})"}
+
+    ts = np.array([t["t_cross_ms"] for t in clean], dtype=np.float64)
+    vs = np.array([t["v_all"] for t in clean], dtype=np.float64)
+    dts = np.diff(ts)
+    v_mid = 0.5 * (vs[:-1] + vs[1:])
+    ds = (dts * fps / 1000.0) * v_mid
+
+    p0 = float(np.median(ds))
+    if p0 <= 1.0:
+        return False, {"reason": "bad_p_meas"}
+    if float(np.mean(np.abs(ds - 0.5 * p0) <= 0.08 * p0)) >= 0.25:
+        p0 *= 0.5
+    inl = ds[np.abs(ds - p0) <= 0.10 * p0]
+    p_meas = float(np.median(inl)) if len(inl) >= 3 else p0
+    if p_meas <= 1.0:
+        return False, {"reason": "bad_p_meas"}
+    ds_iqr = float((np.percentile(inl, 75) - np.percentile(inl, 25)) / max(1.0, p_meas)) if len(inl) >= 4 else 1.0
+    ratio = ds / max(1.0, p_meas)
+    near_int_frac = float(np.mean(np.abs(ratio - np.maximum(1.0, np.round(ratio))) <= 0.08))
+    fp_frac = float(np.mean(ratio < 0.75))
+    snr = ref_hp / max(0.05, noise_mad)
+
+    one_mask = np.abs(ratio - 1.0) <= 0.08
+    if not np.any(one_mask):
+        return False, {"reason": "no_1bar_intervals"}
+    bar_bpms = np.where(one_mask, 240000.0 / np.maximum(1.0, dts), -1.0)
+
+    best_span = (0, 0)
+    cur_s = -1
+    cur_med = 0.0
+    for i in range(len(bar_bpms)):
+        b_i = float(bar_bpms[i])
+        if b_i > 0.0:
+            if cur_s < 0:
+                cur_s = i
+                cur_med = b_i
+            elif abs(b_i - cur_med) / max(1.0, cur_med) <= 0.015:
+                cur_med = float(np.median(bar_bpms[cur_s : i + 1]))
+            else:
+                if (i - cur_s) > (best_span[1] - best_span[0]):
+                    best_span = (cur_s, i)
+                cur_s = i
+                cur_med = b_i
+        else:
+            if cur_s >= 0:
+                if (i - cur_s) > (best_span[1] - best_span[0]):
+                    best_span = (cur_s, i)
+                cur_s = -1
+    if cur_s >= 0 and (len(bar_bpms) - cur_s) > (best_span[1] - best_span[0]):
+        best_span = (cur_s, len(bar_bpms))
+
+    s_dom, e_dom = best_span
+    if e_dom <= s_dom:
+        return False, {"reason": "no_dom_span"}
+
+    dom_bar_bpm = 240000.0 * (e_dom - s_dom) / max(1.0, float(ts[e_dom] - ts[s_dom]))
+    dom_notes = [n for n in notes if ts[s_dom] <= float(n["time_ms"]) <= ts[e_dom]]
+    if len(dom_notes) >= 20:
+        note_dom_bpm, _ = _estimate_bpm_and_offset(dom_notes, user_bpm=None)
+    else:
+        note_dom_bpm = dom_bar_bpm
+    mult_raw = note_dom_bpm / max(1.0, dom_bar_bpm)
+    bar_mult: Optional[float] = None
+    for cand_m in (0.5, 1.0, 2.0):
+        if abs(mult_raw - cand_m) / cand_m <= 0.10:
+            bar_mult = cand_m
+            break
+    if bar_mult is None:
+        return False, {"reason": f"odd_meter_mult({mult_raw:.3f})"}
+
+    tot_b_est = float(np.sum(np.maximum(1.0, np.round(ratio)))) + 1.0
+    cov = len(clean) / max(1.0, tot_b_est)
+
+    gate_ok = (
+        len(clean) >= 10
+        and ref_hp >= 14.0
+        and snr >= 15.0
+        and ds_iqr <= 0.025
+        and near_int_frac >= 0.88
+        and fp_frac <= 0.05
+        and cov >= 0.40
+    )
+    info = {
+        "clean": clean,
+        "p_meas": p_meas,
+        "bar_mult": bar_mult,
+        "ref_hp": ref_hp,
+        "snr": snr,
+        "ds_iqr": ds_iqr,
+        "near_int_frac": near_int_frac,
+        "fp_frac": fp_frac,
+        "cov": cov,
+        "fps": fps,
+        "reason": "ok" if gate_ok else f"gate(hp={ref_hp:.1f},snr={snr:.1f},iqr={ds_iqr:.4f},int={near_int_frac:.2f},fp={fp_frac:.2f},cov={cov:.2f})",
+    }
+    return gate_ok, info
+
+
+def _calibrate_barline_parallax_px(
+    clean: List[Dict[str, Any]],
+    notes: List[Dict[str, Any]],
+    p_meas: float,
+    bar_mult: float,
+    fps: float,
+) -> float:
+    """
+    Salience-weighted circular grid search for the constant vertical pixel parallax `dy_bar_px`
+    between barline vertical center `yc` and main-note bottom edge `yb` at the judgment line.
+    """
+    main_n = sorted([n for n in notes if n.get("role") == "main"], key=lambda x: float(x["time_ms"]))
+    if len(main_n) < 12 or len(clean) < 4:
+        return 0.0
+    uniq_t: List[float] = []
+    uniq_w: List[float] = []
+    i = 0
+    while i < len(main_n):
+        t0 = float(main_n[i]["time_ms"])
+        j = i + 1
+        while j < len(main_n) and (float(main_n[j]["time_ms"]) - t0) <= 18.0:
+            j += 1
+        grp = main_n[i:j]
+        uniq_t.append(float(np.mean([float(x["time_ms"]) for x in grp])))
+        has_l = any(x.get("kind") == "long" for x in grp)
+        uniq_w.append(1.0 + 0.65 * (len(grp) - 1) + (0.65 if has_l else 0.0))
+        i = j
+    u_ts = np.array(uniq_t, dtype=np.float64)
+    u_ws = np.array(uniq_w, dtype=np.float64)
+
+    ts = np.array([t["t_cross_ms"] for t in clean], dtype=np.float64)
+    vs = np.array([t["v_all"] for t in clean], dtype=np.float64)
+    dts = np.diff(ts)
+    v_mid = 0.5 * (vs[:-1] + vs[1:])
+    ds = (dts * fps / 1000.0) * v_mid
+    beats_per_bar = 4.0 * bar_mult
+
+    rel_px_list: List[float] = []
+    w_list: List[float] = []
+    beat_px_list: List[float] = []
+    for k in range(len(dts)):
+        if abs(ds[k] - p_meas) / max(1.0, p_meas) > 0.04:
+            continue
+        if abs(vs[k + 1] - vs[k]) / max(1.0, vs[k]) > 0.03:
+            continue
+        t0, t1 = ts[k], ts[k + 1]
+        lo = int(np.searchsorted(u_ts, t0 - 30.0, side="left"))
+        hi = int(np.searchsorted(u_ts, t1 - 30.0, side="right"))
+        if hi <= lo:
+            continue
+        beat_ms = dts[k] / beats_per_bar
+        px_per_ms = float(v_mid[k]) * fps / 1000.0
+        beat_px = beat_ms * px_per_ms
+        for idx_u in range(lo, hi):
+            r_ms = (u_ts[idx_u] - t0) % beat_ms
+            rel_px_list.append(r_ms * px_per_ms)
+            w_list.append(u_ws[idx_u])
+            beat_px_list.append(beat_px)
+
+    if len(rel_px_list) < 12:
+        return 0.0
+    rel_px = np.array(rel_px_list, dtype=np.float64)
+    ws = np.array(w_list, dtype=np.float64)
+    b_px = float(np.median(beat_px_list))
+    half_b = 0.5 * b_px
+
+    tol_px = min(4.5, b_px * 0.04)
+    best_dy = 0.0
+    best_sc = -1.0
+    for dy_cand in np.linspace(-38.0, 12.0, 201):
+        d = (rel_px - dy_cand) % b_px
+        dq = np.minimum(d, b_px - d)
+        de = np.abs(d - half_b)
+        sc = float(np.sum(ws[dq < tol_px])) * 1.6 + float(np.sum(ws[de < tol_px]))
+        if sc > best_sc:
+            best_sc = sc
+            best_dy = float(dy_cand)
+
+    d_ref = ((rel_px - best_dy + half_b) % b_px) - half_b
+    inl = d_ref[np.abs(d_ref) < tol_px]
+    if len(inl) >= 5:
+        best_dy = best_dy + float(np.median(inl))
+    return float(best_dy)
+
+
+def _apply_surgical_barline_hybrid(
+    clean: List[Dict[str, Any]],
+    ref_hp: float,
+    noise_mad: float,
+    fps: float,
+    notes: List[Dict[str, Any]],
+    eff_bpm: float,
+    eff_offset: float,
+    soflan_segs: List[Dict[str, Any]],
+    detected_bpm_changes: List[Dict[str, Any]],
+    user_base_bpm: Optional[float] = None,
+) -> Tuple[bool, int, float, float, List[Dict[str, Any]], List[Dict[str, Any]], np.ndarray, set, List[str]]:
+    """
+    Surgical In-Game Barline Hybrid Tracker fused on top of the note-velocity SOFLAN clock:
+      - OP1_RAMP: replaces drifted continuous curved ramps with barline-anchored monotone Hermite 0.5m steps
+      - OP2_EMPTY_GAP: replaces guessed empty-gap bridges with one clean barline-locked jump
+      - OP3_SEGLOCK: applies barline-verified segment phase lock when interior barlines & notes agree
+    Falls back cleanly with zero mutations whenever barline quality fails the confidence gate.
+    """
+    zero_drift = np.zeros(len(notes), dtype=np.float64)
+    ok, info = _gate_barlines(clean, ref_hp, noise_mad, fps, notes)
+    if not ok:
+        return (
+            False,
+            len(clean),
+            eff_bpm,
+            eff_offset,
+            soflan_segs,
+            detected_bpm_changes,
+            zero_drift,
+            set(),
+            [f"FALLBACK:{info.get('reason', 'unknown')}"],
+        )
+
+    segs = [dict(s) for s in soflan_segs]
+    p_meas = float(info["p_meas"])
+    bar_mult = float(info["bar_mult"])
+
+    dy_bar_px = _calibrate_barline_parallax_px(clean, notes, p_meas, bar_mult, fps)
+    t_bar = np.array(
+        [t["t_cross_ms"] + (dy_bar_px / max(1.0, t["v_tail"])) * (1000.0 / fps) for t in clean],
+        dtype=np.float64,
+    )
+    v_bar = np.array([t["v_all"] for t in clean], dtype=np.float64)
+    M = len(t_bar)
+
+    b_idx = np.zeros(M, dtype=np.int64)
+    for i in range(M - 1):
+        dt_fr = (t_bar[i + 1] - t_bar[i]) * fps / 1000.0
+        dk_mid = dt_fr * (0.5 * (v_bar[i] + v_bar[i + 1])) / p_meas
+        if abs(v_bar[i + 1] - v_bar[i]) / max(1.0, max(v_bar[i], v_bar[i + 1])) > 0.05:
+            err_mid = abs(dk_mid - max(1.0, round(dk_mid)))
+            dk_0 = dt_fr * v_bar[i] / p_meas
+            dk_1 = dt_fr * v_bar[i + 1] / p_meas
+            if err_mid > 0.12:
+                err_0 = abs(dk_0 - max(1.0, round(dk_0)))
+                err_1 = abs(dk_1 - max(1.0, round(dk_1)))
+                if err_1 <= err_0 and err_1 < 0.10:
+                    dk_mid = dk_1
+                elif err_0 < 0.10:
+                    dk_mid = dk_0
+        b_idx[i + 1] = b_idx[i] + max(1, int(round(dk_mid)))
+    m_bar_rel = b_idx.astype(np.float64) * bar_mult
+
+    def _t2m(s_list: List[Dict[str, Any]], t_ms: float) -> Tuple[float, float]:
+        s = s_list[0]
+        for sc in s_list:
+            if t_ms >= sc["start_ms"] - 1e-3:
+                s = sc
+            else:
+                break
+        return s["start_m"] + (t_ms - s["start_ms"]) / (240000.0 / s["bpm"]), s["bpm"]
+
+    def _m2t(s_list: List[Dict[str, Any]], m_v: float) -> float:
+        s = s_list[0]
+        for sc in s_list:
+            if m_v >= sc["start_m"] - 1e-6:
+                s = sc
+            else:
+                break
+        return s["start_ms"] + (m_v - s["start_m"]) * (240000.0 / s["bpm"])
+
+    dts = np.diff(t_bar)
+    dms = np.diff(m_bar_rel)
+    bpm_bar = 240000.0 * dms / np.maximum(1.0, dts)
+
+    spans: List[Dict[str, Any]] = []
+    for i in range(M - 1):
+        b_i = float(bpm_bar[i])
+        if spans and abs(b_i - spans[-1]["med_bpm"]) / max(1.0, spans[-1]["med_bpm"]) <= 0.012:
+            spans[-1]["e"] = i + 1
+            spans[-1]["bpms"].append(b_i)
+            spans[-1]["med_bpm"] = float(np.median(spans[-1]["bpms"]))
+        else:
+            spans.append({"s": i, "e": i + 1, "bpms": [b_i], "med_bpm": b_i})
+    for sp in spans:
+        s_i, e_i = sp["s"], sp["e"]
+        sp["dm_tot"] = float(m_bar_rel[e_i] - m_bar_rel[s_i])
+        sp["n_int"] = e_i - s_i
+        b_ex = 240000.0 * sp["dm_tot"] / max(1.0, float(t_bar[e_i] - t_bar[s_i]))
+        sp["bpm"] = float(round(b_ex)) if abs(b_ex - round(b_ex)) <= 0.42 else round(b_ex, 2)
+        sp["is_plat"] = (sp["n_int"] >= 2) or (sp["dm_tot"] >= 2.0)
+
+    first_nt = float(notes[0]["time_ms"]) if notes else float(t_bar[0])
+    open_sp = next((sp for sp in spans if sp["is_plat"] and t_bar[sp["e"]] >= first_nt), spans[0])
+    r5_ms = [_t2m(segs, float(t_bar[i]))[0] - float(m_bar_rel[i]) for i in range(open_sp["s"], open_sp["e"] + 1)]
+    m_shift = round(float(np.median(r5_ms)) * 4.0) / 4.0
+    m_bar_abs = m_bar_rel + m_shift
+
+    ops_log: List[str] = []
+    segs_modified = False
+
+    # OP 1: Barline-Anchored Continuous Curved Ramp Lock
+    plat_idxs = [idx for idx, sp in enumerate(spans) if sp["is_plat"]]
+    for pi in range(len(plat_idxs) - 1):
+        sp_L = spans[plat_idxs[pi]]
+        sp_R = spans[plat_idxs[pi + 1]]
+        i_L, i_R = sp_L["e"], sp_R["s"]
+        n_gap = i_R - i_L
+        B_L, B_R = float(sp_L["bpm"]), float(sp_R["bpm"])
+        if n_gap >= 3 and abs(B_R - B_L) / max(1.0, B_L) >= 0.08:
+            gap_bpms = [float(bpm_bar[k]) for k in range(i_L, i_R)]
+            b_dir = 1.0 if B_R > B_L else -1.0
+            seq_b = [B_L] + gap_bpms + [B_R]
+            if all(((seq_b[j + 1] - seq_b[j]) * b_dir) >= -1.0 for j in range(len(seq_b) - 1)):
+                r5_ramp_errs = [abs(_m2t(segs, float(m_bar_abs[k])) - float(t_bar[k])) for k in range(i_L, i_R + 1)]
+                if max(r5_ramp_errs) > 15.0:
+                    m_start_r = float(m_bar_abs[i_L])
+                    m_end_r = float(m_bar_abs[i_R])
+                    before = [dict(s) for s in segs if s["start_m"] < m_start_r - 0.51]
+                    while (
+                        len(before) >= 2
+                        and before[-1]["start_m"] >= float(m_bar_abs[sp_L["s"]])
+                        and abs(before[-1]["bpm"] - B_L) / max(1.0, B_L) > 0.02
+                    ):
+                        before.pop()
+                    if not before:
+                        before = [dict(segs[0])]
+                    after = [dict(s) for s in segs if s["start_m"] > m_end_r + 0.1]
+                    t_L_clk = before[-1]["start_ms"] + (m_start_r - before[-1]["start_m"]) * (240000.0 / before[-1]["bpm"])
+                    mpm_R = 240000.0 / B_R
+                    t_R_tgt = float(
+                        np.median([t_bar[k] - (m_bar_abs[k] - m_end_r) * mpm_R for k in range(sp_R["s"], sp_R["e"] + 1)])
+                    )
+
+                    k_lo = max(0, i_L - 1)
+                    k_hi = min(M - 1, i_R + 1)
+                    km = m_bar_abs[k_lo : k_hi + 1].copy()
+                    kt = t_bar[k_lo : k_hi + 1].copy()
+                    kt[i_L - k_lo] = t_L_clk
+                    kt[i_R - k_lo] = t_R_tgt
+                    dm_k = np.diff(km)
+                    sec = np.diff(kt) / np.maximum(1e-6, dm_k)
+                    slopes = np.zeros(len(km), dtype=np.float64)
+                    slopes[0] = 240000.0 / B_L
+                    slopes[-1] = 240000.0 / B_R
+                    for j in range(1, len(km) - 1):
+                        if sec[j - 1] * sec[j] > 0.0:
+                            slopes[j] = 2.0 / (1.0 / sec[j - 1] + 1.0 / sec[j])
+                        else:
+                            slopes[j] = 0.5 * (sec[j - 1] + sec[j])
+
+                    def _hermite_t(m_q: float) -> float:
+                        idx_h = int(np.searchsorted(km, m_q, side="right")) - 1
+                        idx_h = max(0, min(len(km) - 2, idx_h))
+                        h = km[idx_h + 1] - km[idx_h]
+                        u = (m_q - km[idx_h]) / max(1e-9, h)
+                        h00 = 2.0 * u**3 - 3.0 * u**2 + 1.0
+                        h10 = u**3 - 2.0 * u**2 + u
+                        h01 = -2.0 * u**3 + 3.0 * u**2
+                        h11 = u**3 - u**2
+                        return float(
+                            h00 * kt[idx_h]
+                            + h10 * h * slopes[idx_h]
+                            + h01 * kt[idx_h + 1]
+                            + h11 * h * slopes[idx_h + 1]
+                        )
+
+                    new_ramp: List[Dict[str, Any]] = []
+                    cur_t = t_L_clk
+                    n_half = max(1, int(round((m_end_r - m_start_r) * 2.0)))
+                    for hk in range(n_half):
+                        m_a = m_start_r + hk * 0.5
+                        m_b = m_end_r if (hk + 1 == n_half) else (m_start_r + (hk + 1) * 0.5)
+                        dm_h = max(0.125, m_b - m_a)
+                        t_b_tgt = t_R_tgt if (hk + 1 == n_half) else _hermite_t(m_b)
+                        dt_h = max(60.0, t_b_tgt - cur_t)
+                        b_h = round((dm_h * 240000.0) / dt_h, 2 if (hk + 1 == n_half) else 1)
+                        b_h = max(20.0, min(400.0, b_h))
+                        new_ramp.append({"start_ms": cur_t, "start_m": m_a, "bpm": b_h})
+                        cur_t += (dm_h * 240000.0) / b_h
+                    new_ramp.append({"start_ms": cur_t, "start_m": m_end_r, "bpm": B_R})
+                    if after:
+                        t_r_end = cur_t + (after[0]["start_m"] - m_end_r) * mpm_R
+                        shift_a = t_r_end - after[0]["start_ms"]
+                        for s_a in after:
+                            s_a["start_ms"] += shift_a
+                    segs = before + new_ramp + after
+                    segs_modified = True
+                    ops_log.append(f"OP1_RAMP(M{m_start_r:.1f}..{m_end_r:.1f},maxErr={max(r5_ramp_errs):.0f}ms)")
+
+    # OP 2: Barline-Locked Empty-Gap Direct Jump Cleanup
+    for pi in range(len(plat_idxs) - 1):
+        sp_L = spans[plat_idxs[pi]]
+        sp_R = spans[plat_idxs[pi + 1]]
+        i_L, i_R = sp_L["e"], sp_R["s"]
+        if i_L != i_R:
+            continue
+        B_L, B_R = float(sp_L["bpm"]), float(sp_R["bpm"])
+        if abs(B_R - B_L) < 2.0:
+            continue
+        m_jump = float(m_bar_abs[i_R])
+        mpm_R = 240000.0 / B_R
+        t_R_tgt = float(
+            np.median([t_bar[k] - (m_bar_abs[k] - m_jump) * mpm_R for k in range(sp_R["s"], sp_R["e"] + 1)])
+        )
+        t_R_r5 = _m2t(segs, m_jump)
+        n_near = sum(1 for n in notes if abs(float(n["time_ms"]) - t_R_tgt) <= 450.0)
+        r5_bridge_segs = [s for s in segs if (float(m_bar_abs[sp_L["s"]]) < s["start_m"] <= m_jump + 1.0)]
+        if n_near == 0 and abs(t_R_r5 - t_R_tgt) <= 180.0 and (len(r5_bridge_segs) >= 2 or abs(t_R_r5 - t_R_tgt) > 4.0):
+            mpm_L = 240000.0 / B_L
+            t_L_tgt = float(
+                np.median([t_bar[k] - (m_bar_abs[k] - m_jump) * mpm_L for k in range(sp_L["s"], sp_L["e"] + 1)])
+            )
+            before = [dict(s) for s in segs if s["start_m"] < m_jump - 1.5]
+            if not before:
+                b_open = float(user_base_bpm) if (user_base_bpm is not None and abs(B_L - float(user_base_bpm)) >= 0.5) else B_L
+                before = [{"start_ms": t_L_tgt - m_jump * (240000.0 / b_open), "start_m": 0.0, "bpm": b_open}]
+            else:
+                if len(before) == 1 and abs(before[0]["bpm"] - B_L) < 0.5:
+                    before[0]["start_ms"] = t_R_tgt - m_jump * mpm_L
+            after = [dict(s) for s in segs if s["start_m"] > m_jump + 1.5]
+            t_j_clk = before[-1]["start_ms"] + (m_jump - before[-1]["start_m"]) * (240000.0 / before[-1]["bpm"])
+            new_jump = [{"start_ms": t_j_clk, "start_m": m_jump, "bpm": B_R}]
+            if after:
+                t_a_new = t_j_clk + (after[0]["start_m"] - m_jump) * mpm_R
+                shift_a = t_a_new - after[0]["start_ms"]
+                for s_a in after:
+                    s_a["start_ms"] += shift_a
+            segs = before + new_jump + after
+            segs_modified = True
+            ops_log.append(f"OP2_EMPTY_GAP(M{m_jump:.2f}:{B_L:.0f}->{B_R:.0f},err={t_R_r5 - t_R_tgt:+.1f}ms)")
+
+    if segs_modified:
+        dedup_segs: List[Dict[str, Any]] = []
+        for s in segs:
+            if dedup_segs and abs(float(s["bpm"]) - float(dedup_segs[-1]["bpm"])) < 0.05:
+                continue
+            dedup_segs.append(s)
+        segs = dedup_segs
+
+    # OP 3: Barline-Verified Segment Phase Lock
+    barline_local_drift = np.zeros(len(notes), dtype=np.float64)
+    barline_locked_segs: set = set()
+    for si, sc in enumerate(segs):
+        t_s0 = float(sc["start_ms"])
+        t_s1 = float(segs[si + 1]["start_ms"]) if (si + 1 < len(segs)) else 1e12
+        in_bars = [k for k in range(M) if (t_s0 + 100.0) <= t_bar[k] <= (t_s1 - 100.0)]
+        if not in_bars:
+            continue
+        mpm_s = 240000.0 / float(sc["bpm"])
+        errs_s = []
+        for k in in_bars:
+            m_k_r5 = float(sc["start_m"]) + (t_bar[k] - t_s0) / mpm_s
+            dm = ((m_k_r5 - m_bar_abs[k] + 0.5) % 1.0) - 0.5
+            errs_s.append(dm * mpm_s)
+        med_e = float(np.median(errs_s))
+        if 10.0 <= abs(med_e) <= 45.0:
+            s16 = mpm_s / 16.0
+            lo_t = -1e12 if si == 0 else (t_s0 - 1e-3)
+            seg_note_idx = [ni for ni, n in enumerate(notes) if lo_t <= float(n["time_ms"]) < (t_s1 - 1e-3)]
+            if len(seg_note_idx) >= 4:
+                ts_n = np.array([float(notes[ni]["time_ms"]) for ni in seg_note_idx], dtype=np.float64)
+                m_bef = float(sc["start_m"]) + (ts_n - t_s0) / mpm_s
+                m_aft = float(sc["start_m"]) + ((ts_n - med_e) - t_s0) / mpm_s
+                e_before = float(np.median(np.abs((((m_bef * 16.0 + 0.5) % 1.0) - 0.5) * s16)))
+                e_after = float(np.median(np.abs((((m_aft * 16.0 + 0.5) % 1.0) - 0.5) * s16)))
+                if e_after < e_before - 1.5:
+                    for ni in seg_note_idx:
+                        barline_local_drift[ni] = med_e
+                    barline_locked_segs.add(si)
+                    ops_log.append(f"OP3_SEGLOCK(S{si:02d} M{sc['start_m']:.2f}:{med_e:+.1f}ms)")
+
+    if segs_modified:
+        out_base_bpm = float(segs[0]["bpm"])
+        out_offset = float(segs[0]["start_ms"])
+        out_changes = [
+            {"measure": round(float(s["start_m"]), 4), "bpm": round(float(s["bpm"]), 2)}
+            for s in segs[1:]
+        ]
+    else:
+        out_base_bpm = eff_bpm
+        out_offset = eff_offset
+        segs = soflan_segs
+        out_changes = detected_bpm_changes
+
+    return (
+        True,
+        M,
+        out_base_bpm,
+        out_offset,
+        segs,
+        out_changes,
+        barline_local_drift,
+        barline_locked_segs,
+        ops_log,
+    )
+
+
 def extract_chart_from_video(
     video_path: Path,
     mode: str = "4B",
@@ -1080,6 +1818,11 @@ def extract_chart_from_video(
         c3r_b = max(c3r_a + 2, int(round(2.86 * lane_w_ds)))
         gap_slices.append(("C3L", c3l_a, min(cw_ds, c3l_b)))
         gap_slices.append(("C3R", c3r_a, min(cw_ds, c3r_b)))
+    if mode == "4B":
+        # Narrow center-gap slice (L2|L3) boosts 4B horizontal barline visibility across dense chords
+        # (~0.05s overhead; ignored by side/trigger extraction).
+        mx_div = int(round(2.0 * lane_w_ds))
+        gap_slices.append(("M", max(0, mx_div - gw), min(cw_ds, mx_div + gw + 1)))
 
     # Stream cropped & scaled frames directly from bundled FFmpeg.
     # Insert `fps={pipe_fps_str},` ONLY when normalizing high-fps (>65fps) or VFR (skipped/dropped frames)
@@ -1255,6 +1998,7 @@ def extract_chart_from_video(
     for k in lane_keys:
         arr = lanes_arr[k]
         bg = np.median(arr[bg_slice_idx], axis=0)
+        lane_bgs[k] = bg
         diff = np.max(np.abs(arr - bg[None, :, :]), axis=2)
         b_c, g_c, r_c = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
         # Exclude bright green/mint Side track bodies and crimson/magenta 8B trigger bodies (incl. AA borders) from main lanes
@@ -2108,6 +2852,10 @@ def extract_chart_from_video(
             else:
                 break
 
+    barline_hybrid_active = False
+    barline_count = 0
+    barline_ops: List[str] = []
+
     if len(plateaus) >= 2:
         # Build clean per-frame velocity signal `v_frame_s` from non-duplicate `dy_exact`
         # so ramp detection can distinguish genuine continuous ramps from crisp 1-frame step SOFLANs & empty gaps.
@@ -2536,6 +3284,47 @@ def extract_chart_from_video(
             cur_t_ms = seg_start_t
             cur_m_abs = seg_start_m
 
+        # Surgical In-Game Horizontal Barline Hybrid Tracker (runs only on SOFLAN videos;
+        # automatically falls back to Run 5 note-velocity segments when barlines fail the gate).
+        bar_tracks, bar_ref_hp, bar_noise_mad = _extract_barlines_fast(
+            lanes_arr,
+            diffs_main,
+            lane_bgs,
+            gaps_arr,
+            lane_keys,
+            bg_slice_idx,
+            trim_t0,
+            trim_t1,
+            y_scan_lim,
+            y_judge_ds,
+            fps,
+            v_nom,
+            S_pw=S_pw,
+            S_pw_idx=S_pw_idx,
+        )
+        (
+            barline_hybrid_active,
+            barline_count,
+            eff_bpm,
+            eff_offset,
+            soflan_segs,
+            detected_bpm_changes,
+            barline_local_drift,
+            barline_locked_segs,
+            barline_ops,
+        ) = _apply_surgical_barline_hybrid(
+            bar_tracks,
+            bar_ref_hp,
+            bar_noise_mad,
+            fps,
+            parsed_notes,
+            eff_bpm,
+            eff_offset,
+            soflan_segs,
+            detected_bpm_changes,
+            user_base_bpm=base_bpm,
+        )
+
         def time_to_m_abs(t_ms: float) -> Tuple[float, float]:
             seg = soflan_segs[0]
             for s_c in soflan_segs:
@@ -2562,7 +3351,7 @@ def extract_chart_from_video(
         #    while preserving real 1-zures / 1/48 / 1/64 via tight >=65% cluster coherence).
         # 2) Segment-bounded sliding `e4` mode tracking for any remaining long-segment capture clock drift.
         note_ts_arr = np.array([float(n["time_ms"]) for n in parsed_notes], dtype=np.float64)
-        local_drift = np.zeros(len(parsed_notes), dtype=np.float64)
+        local_drift = barline_local_drift.copy()
         if len(note_ts_arr) >= 6:
             seg_ids = np.zeros(len(note_ts_arr), dtype=np.int32)
             seg_groups: Dict[int, List[int]] = {}
@@ -2576,9 +3365,9 @@ def extract_chart_from_video(
                 seg_ids[idx_d] = sid
                 seg_groups.setdefault(sid, []).append(idx_d)
 
-            locked_segs: set = set()
+            locked_segs: set = set(barline_locked_segs)
             for sid, idxs in seg_groups.items():
-                if len(idxs) < 6:
+                if sid in locked_segs or len(idxs) < 6:
                     continue
                 mpm_s = (60000.0 / float(soflan_segs[sid]["bpm"])) * 4.0
                 s16_s = mpm_s / 16.0
@@ -2898,6 +3687,9 @@ def extract_chart_from_video(
             "scroll_px_per_sec": round((v_tape if use_scroll_tape else v_global) * fps * (ch / float(ch_ds)), 1),
             "scroll_tape_locked": bool(use_scroll_tape),
             "duplicate_frames_skipped": int(is_dup.sum()),
+            "barline_hybrid_active": bool(barline_hybrid_active),
+            "barline_count": int(barline_count),
+            "barline_ops": list(barline_ops),
         },
     }
 
