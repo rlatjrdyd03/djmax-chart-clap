@@ -2385,8 +2385,13 @@ def extract_chart_from_video(
         m_idx = int(math.floor(c_m_abs + 1e-7))
         raw_p = max(0.0, c_m_abs - m_idx)
         vid_min_offgrid_px = 0.0 if fps >= 55.0 else 1.15
+        vid_min_offgrid_m = (7.0 / max(200.0, c_mpm)) if fps >= 55.0 else 0.0
         carry, q_pos, subdiv = quantize_measure_pos(
-            raw_p, measure_px=q_measure_px, allowed_divs=allowed_divs, min_offgrid_px=vid_min_offgrid_px
+            raw_p,
+            measure_px=q_measure_px,
+            allowed_divs=allowed_divs,
+            min_offgrid_px=vid_min_offgrid_px,
+            min_offgrid_m=vid_min_offgrid_m,
         )
         m_idx = max(0, m_idx + carry)
         chord_meta.append({
