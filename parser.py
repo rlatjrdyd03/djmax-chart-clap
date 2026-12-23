@@ -581,6 +581,7 @@ def quantize_measure_pos(
     raw_pos: float,
     measure_px: float,
     allowed_divs: List[int],
+    min_offgrid_px: float = 1.15,
 ) -> Tuple[int, float, int]:
     complexity_cost_px = {
         1: 0.0,
@@ -617,7 +618,7 @@ def quantize_measure_pos(
     # If the note does not cleanly fit any standard 1/4..1/64 grid (e.g. 5/7-tuplets, 1/96+,
     # intentional zures, or off-grid beats), classify as 192 ("Other / Non-64th") and keep raw_pos!
     max_div = max(allowed_divs) if allowed_divs else 64
-    if best_err_m > (0.30 / float(max(64, max_div))) and best_err_px > 1.15:
+    if best_err_m > (0.28 / float(max(64, max_div))) and best_err_px >= min_offgrid_px:
         carry = 0
         q_pos = float(raw_pos)
         if q_pos >= 1.0 - 1e-7:
