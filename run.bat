@@ -15,7 +15,7 @@ if defined PY_EXE goto :launch
 where python >nul 2>&1
 if errorlevel 1 goto :no_python
 
-python -c "import fastapi, uvicorn, cv2, numpy, scipy, PIL, imageio_ffmpeg, yt_dlp" >nul 2>&1
+python -c "import fastapi, uvicorn, cv2, numpy, scipy, PIL, imageio_ffmpeg" >nul 2>&1
 if not errorlevel 1 (
     set "PY_EXE=python"
     goto :launch

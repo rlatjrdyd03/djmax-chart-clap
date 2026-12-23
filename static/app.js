@@ -203,14 +203,6 @@
     inputGameplayVideo: document.getElementById("inputGameplayVideo"),
     inputChartImage: document.getElementById("inputChartImage"),
 
-    btnOpenYoutube: document.getElementById("btnOpenYoutube"),
-    youtubeModal: document.getElementById("youtubeModal"),
-    btnCloseYoutube: document.getElementById("btnCloseYoutube"),
-    inputYoutubeUrl: document.getElementById("inputYoutubeUrl"),
-    btnSubmitYoutube: document.getElementById("btnSubmitYoutube"),
-    chkYtAutoExtract: document.getElementById("chkYtAutoExtract"),
-    lblYtStatus: document.getElementById("lblYtStatus"),
-
     btnExpOverlay: document.getElementById("btnExpOverlay"),
     btnExpPlanePng: document.getElementById("btnExpPlanePng"),
     btnSaveJson: document.getElementById("btnSaveJson"),
@@ -462,22 +454,22 @@
     }
 
     const rows = [
-      { label: "1/4 정박", c: SUBDIV_COLORS[4], v: counts[4] },
-      { label: "1/8 엇박", c: SUBDIV_COLORS[8], v: counts[8] },
-      { label: "1/12 3연음", c: SUBDIV_COLORS[12], v: counts[12] },
-      { label: "1/16 16비트", c: SUBDIV_COLORS[16], v: counts[16] },
-      { label: "1/24 6연음", c: SUBDIV_COLORS[24], v: counts[24] },
-      { label: "1/32 32비트", c: SUBDIV_COLORS[32], v: counts[32] },
-      { label: "1/48 12연음", c: SUBDIV_COLORS[48], v: counts[48] },
-      { label: "1/64 64비트", c: SUBDIV_COLORS[64], v: counts[64] },
-      { label: "기타 (1/64 외)", c: SUBDIV_COLORS[192], v: counts[192] },
-      { label: "롱노트", c: "#646c7a", v: longCnt },
+      { label: "1/4 정박", c: getSubdivColor(4, state.colorMode), v: counts[4] },
+      { label: "1/8 엇박", c: getSubdivColor(8, state.colorMode), v: counts[8] },
+      { label: "1/12 3연음", c: getSubdivColor(12, state.colorMode), v: counts[12] },
+      { label: "1/16 16비트", c: getSubdivColor(16, state.colorMode), v: counts[16] },
+      { label: "1/24 6연음", c: getSubdivColor(24, state.colorMode), v: counts[24] },
+      { label: "1/32 32비트", c: getSubdivColor(32, state.colorMode), v: counts[32] },
+      { label: "1/48 12연음", c: getSubdivColor(48, state.colorMode), v: counts[48] },
+      { label: "1/64 64비트", c: getSubdivColor(64, state.colorMode), v: counts[64] },
+      { label: "기타 (1/64 외)", c: getSubdivColor(192, state.colorMode), v: counts[192] },
+      { label: "롱노트", style: "background:transparent;border:1.5px solid #9aa2b0;box-sizing:border-box", v: longCnt },
       { label: state.mode === "8B" ? "사이드/트리거" : "사이드 트랙", c: state.mode === "8B" ? "#e83a3e" : "#34c6e2", v: sideCnt + trigCnt },
     ];
 
     el.subdivStatsGrid.innerHTML = rows.map((r) => `
       <div class="stat-cell">
-        <span class="stat-tag"><span class="swatch" style="background:${r.c}"></span>${r.label}</span>
+        <span class="stat-tag"><span class="swatch" style="${r.style || `background:${r.c}`}"></span>${r.label}</span>
         <span class="mono">${r.v}</span>
       </div>
     `).join("");
@@ -1121,7 +1113,7 @@
 
       for (const n of state.notes) {
         if (n.img_x == null || n.img_y == null) continue;
-        ctx.strokeStyle = SUBDIV_COLORS[n.subdivision] || "#f5c542";
+        ctx.strokeStyle = getSubdivColor(n.subdivision, state.colorMode);
         ctx.lineWidth = 1.4 * inv;
         const r = Math.max(2.5 * inv, 2.2);
         ctx.beginPath();
@@ -1375,7 +1367,7 @@
         const dt = tMs - n.time_ms;
         if (dt < -12 || dt > 65) continue;
         const a = Math.max(0, 1 - Math.abs(dt) / 65);
-        const col = SUBDIV_COLORS[n.subdivision] || "#f0b24a";
+        const col = getSubdivColor(n.subdivision, state.colorMode);
         ctx.fillStyle = col;
         ctx.globalAlpha = 0.35 + 0.55 * a;
         if (n.role === "side" || n.role === "trigger") {
@@ -1731,65 +1723,6 @@
       await extractChartFromLoadedVideo();
     } catch (err) {
       setStatus(`영상 로드 오류 (${file.name}): ${err.message || "네트워크 오류 또는 손상된 파일입니다."}`);
-    }
-  }
-
-  async function importYoutubeVideo() {
-    const rawUrl = (el.inputYoutubeUrl.value || "").trim();
-    if (!rawUrl) {
-      el.lblYtStatus.hidden = false;
-      el.lblYtStatus.classList.add("error");
-      el.lblYtStatus.textContent = "유튜브 링크를 입력해 주세요.";
-      el.inputYoutubeUrl.focus();
-      return;
-    }
-    pausePlayback();
-    state.extractReqId++;
-    el.btnSubmitYoutube.disabled = true;
-    el.inputYoutubeUrl.disabled = true;
-    el.lblYtStatus.hidden = false;
-    el.lblYtStatus.classList.remove("error");
-    const t0 = performance.now();
-    const timer = setInterval(() => {
-      const sec = ((performance.now() - t0) / 1000).toFixed(1);
-      el.lblYtStatus.textContent = `유튜브 영상 다운로드 및 기어 자동 탐지 중... (${sec}s)`;
-    }, 200);
-    el.lblYtStatus.textContent = "유튜브 영상 다운로드 및 기어 자동 탐지 중...";
-    setStatus("유튜브 영상 다운로드 중...");
-
-    try {
-      const res = await fetch("/api/import-youtube", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ url: rawUrl, mode: state.mode }),
-      });
-      const info = await readJsonSafe(res, "다운로드 실패");
-      if (!res.ok) throw new Error(info.detail || "다운로드 실패");
-
-      if (info.detected_mode) {
-        state.mode = info.detected_mode;
-        el.modeBtns.forEach((b) => b.classList.toggle("active", b.dataset.mode === state.mode));
-      }
-      if (info.title) {
-        el.inputExportTitle.value = info.title;
-      }
-
-      const autoExtract = !!(el.chkYtAutoExtract && el.chkYtAutoExtract.checked);
-      el.youtubeModal.hidden = true;
-      el.lblYtStatus.hidden = true;
-      await applyLoadedGameplayVideo(info, info.title || info.filename || "youtube.mp4", autoExtract);
-      if (autoExtract) {
-        await extractChartFromLoadedVideo();
-      }
-    } catch (err) {
-      el.lblYtStatus.hidden = false;
-      el.lblYtStatus.classList.add("error");
-      el.lblYtStatus.textContent = err.message;
-      setStatus(`유튜브 오류: ${err.message}`);
-    } finally {
-      clearInterval(timer);
-      el.btnSubmitYoutube.disabled = false;
-      el.inputYoutubeUrl.disabled = false;
     }
   }
 
@@ -2339,34 +2272,8 @@
       if (e.key === "Escape") {
         if (!el.guideModal.hidden) el.guideModal.hidden = true;
         if (el.libraryModal && !el.libraryModal.hidden) el.libraryModal.hidden = true;
-        if (el.youtubeModal && !el.youtubeModal.hidden && !el.btnSubmitYoutube.disabled) el.youtubeModal.hidden = true;
       }
     });
-
-    if (el.btnOpenYoutube && el.youtubeModal) {
-      el.btnOpenYoutube.addEventListener("click", () => {
-        el.youtubeModal.hidden = false;
-        el.lblYtStatus.hidden = true;
-        el.lblYtStatus.classList.remove("error");
-        setTimeout(() => {
-          el.inputYoutubeUrl.focus();
-          el.inputYoutubeUrl.select();
-        }, 30);
-      });
-      el.btnCloseYoutube.addEventListener("click", () => {
-        if (!el.btnSubmitYoutube.disabled) el.youtubeModal.hidden = true;
-      });
-      el.youtubeModal.addEventListener("mousedown", (e) => {
-        if (e.target === el.youtubeModal && !el.btnSubmitYoutube.disabled) el.youtubeModal.hidden = true;
-      });
-      el.btnSubmitYoutube.addEventListener("click", importYoutubeVideo);
-      el.inputYoutubeUrl.addEventListener("keydown", (e) => {
-        if (e.key === "Enter") {
-          e.preventDefault();
-          importYoutubeVideo();
-        }
-      });
-    }
 
     if (el.btnOpenLibrary && el.libraryModal) {
       el.btnOpenLibrary.addEventListener("click", async () => {
@@ -2568,6 +2475,7 @@
     el.tabBtns.forEach((btn) => btn.addEventListener("click", () => switchTab(btn.dataset.tab)));
     el.selColorMode.addEventListener("change", () => {
       state.colorMode = el.selColorMode.value;
+      updateStatsPanel();
       if (!state.isManualCvChart && state.notes.length) {
         refreshPlaneChartPreview();
       }

@@ -20,10 +20,8 @@
         <button type="button" class="seg-btn" data-mode="8B">8B</button>
       </div>
 
-      <label class="btn btn-accent" for="inputGameplayVideo" title="녹화한 플레이 영상(.mp4)을 열어 기어에서 노트와 클랩음을 자동 추출합니다">플레이 영상 열기</label>
+      <label class="btn btn-accent" for="inputGameplayVideo" title="녹화한 플레이 영상(.mp4/.mkv/.webm/.mov)을 열어 기어에서 노트와 클랩음을 자동 추출합니다">플레이 영상 열기</label>
       <input type="file" id="inputGameplayVideo" accept="video/mp4,video/webm,video/x-matroska,video/quicktime,.mp4,.mkv,.webm,.mov,.avi,.flv,.ts,.m4v" hidden />
-
-      <button type="button" class="btn btn-accent" id="btnOpenYoutube" title="유튜브 플레이 영상 링크를 붙여넣어 바로 다운로드하고 채보·클랩을 추출합니다">유튜브 링크</button>
 
       <label class="btn" for="inputChartImage" title="평면 채보 이미지(PNG/JPG) 또는 저장한 채보 JSON 열기 (Ctrl+V 지원)">이미지 / JSON</label>
       <input type="file" id="inputChartImage" accept="image/png,image/jpeg,image/webp,image/bmp,.json,application/json" hidden />
@@ -381,16 +379,16 @@
         <button type="button" class="btn-xs" id="btnCloseGuide">닫기</button>
       </div>
       <div class="modal-body">
-        <h4>1. 플레이 영상 / 유튜브 링크에서 채보·클랩 원클릭 자동 추출 (추천)</h4>
+        <h4>1. 플레이 영상에서 채보·클랩 원클릭 자동 추출 (추천)</h4>
         <ol>
-          <li>상단 <strong>[플레이 영상 열기]</strong>로 녹화본(<code>.mp4</code>/<code>.mkv</code>/<code>.webm</code>)을 선택하거나, <strong>[유튜브 링크]</strong>에 영상 주소를 붙여넣습니다.</li>
+          <li>상단 <strong>[플레이 영상 열기]</strong>로 녹화본(<code>.mp4</code>/<code>.mkv</code>/<code>.webm</code>/<code>.mov</code>)을 선택합니다.</li>
           <li><strong>키 모드(4B/5B/6B/8B)·기어 영역·판정선</strong>을 자동으로 판별한 뒤 곧바로 단타·롱노트·사이드·8B 트리거·변속(SOFLAN)과 클랩음까지 한 번에 추출합니다.</li>
           <li>필요하면 <strong>[영상 분석 &amp; 검수]</strong> 탭에서 키 모드나 기어 테두리·구간을 수정한 뒤 <strong>[채보·클랩 추출]</strong>로 다시 추출할 수 있습니다.</li>
         </ol>
 
         <h4>2. 권장 녹화 환경 (0.1~0.5ms 최고 정밀도 기준)</h4>
         <ul>
-          <li><strong>녹화 도구</strong>: <strong>OBS Studio (게임 캡처)</strong> 권장 <em>(유튜브 720p/1080p 링크도 지원)</em></li>
+          <li><strong>녹화 도구</strong>: <strong>OBS Studio (게임 캡처)</strong> 권장 <em>(디스플레이 캡처·Windows 녹화도 지원)</em></li>
           <li><strong>해상도 · 프레임</strong>: <strong><code>1920×1080 (FHD)</code> 이상 · <code>60fps</code></strong> 권장 <em>(720p·30fps·창모드·21:9/32:9·16:10도 자동 지원)</em></li>
           <li><strong>인게임 배속</strong>: <strong><code>4.0 ~ 6.5</code> (평소 플레이 배속)</strong> 권장 <em>(3.0 저배속도 동작하지만, 4.0 이상이 가장 정확)</em></li>
           <li><strong>화면 · 스킨</strong>: <strong>BGA 어둡게(또는 끄기)</strong>, 과도한 키빔·히트 이펙트·높은 반투명 기어는 피할수록 정확도 상승</li>
@@ -440,34 +438,6 @@
     </div>
   </div>
 
-  <!-- YouTube Link Import Modal -->
-  <div class="modal-backdrop" id="youtubeModal" hidden>
-    <div class="modal-box modal-youtube" role="dialog" aria-modal="true" aria-labelledby="youtubeModalTitle">
-      <div class="modal-head">
-        <span id="youtubeModalTitle">유튜브 플레이 영상 불러오기</span>
-        <button type="button" class="btn-xs" id="btnCloseYoutube">닫기</button>
-      </div>
-      <div class="modal-body yt-modal-body">
-        <p class="yt-desc">유튜브 플레이 영상 주소를 붙여넣으면 1080p 이하 영상·음원을 받아 기어 영역과 판정선을 자동으로 탐지합니다.</p>
-        <div class="yt-input-row">
-          <input
-            type="url"
-            id="inputYoutubeUrl"
-            class="yt-url-input"
-            placeholder="https://www.youtube.com/watch?v=... 또는 https://youtu.be/..."
-            autocomplete="off"
-          />
-          <button type="button" class="btn btn-accent" id="btnSubmitYoutube">불러오기</button>
-        </div>
-        <div class="check-row yt-opt-row">
-          <label><input type="checkbox" id="chkYtAutoExtract" checked /> 불러온 뒤 채보·클랩 자동 추출까지 한 번에 실행</label>
-        </div>
-        <div id="lblYtStatus" class="yt-status-box" hidden></div>
-        <p class="guide-footnote">※ 재생목록 파라미터(&amp;list=...)가 붙어 있어도 해당 단일 영상만 내려받습니다. 제목에 4B/5B/6B/8B가 있으면 키 모드도 자동 선택됩니다.</p>
-      </div>
-    </div>
-  </div>
-
-  <script src="/static/app.js?v=32"></script>
+  <script src="/static/app.js?v=33"></script>
 </body>
 </html>
