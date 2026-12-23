@@ -2346,16 +2346,128 @@ def extract_chart_from_video(
         allowed_divs = [d for d in [4, 8, 12, 16, 24, 32, 48, 64] if d <= vid_max_div]
         q_measure_px = 240.0 if use_scroll_tape else 150.0
 
+    # 9b. Context-aware chord unification + beat-level binary/triplet refinement (with 1-zure protection!)
+    # Precompute drift-corrected times & measure positions for all notes.
+    n_notes = len(parsed_notes)
+    t_corrs = [parsed_notes[i]["time_ms"] - float(local_drift[i]) for i in range(n_notes)]
+    m_abs_list = [0.0] * n_notes
+    mpm_list = [2000.0] * n_notes
+    for i in range(n_notes):
+        ma, lmpm = time_to_m_abs(t_corrs[i])
+        m_abs_list[i] = ma
+        mpm_list[i] = lmpm
+
+    # Step 1: Tight chord clustering (<= 3.5ms main-to-main, <= 5.0ms involving side/trigger).
+    # Real 1-zures (even 240 BPM 1/128 = 7.8ms) are >= 7ms apart, so tight thresholds NEVER merge 1-zures!
+    order_idx = sorted(range(n_notes), key=lambda i: t_corrs[i])
+    chords: List[List[int]] = []
+    for i in order_idx:
+        if chords:
+            cur = chords[-1]
+            cur_lanes = {parsed_notes[j]["lane"] for j in cur}
+            if parsed_notes[i]["lane"] not in cur_lanes:
+                anchor_t = float(np.median([t_corrs[j] for j in cur]))
+                has_non_main = (parsed_notes[i]["role"] != "main") or any(parsed_notes[j]["role"] != "main" for j in cur)
+                chord_tol_ms = 5.0 if has_non_main else 3.5
+                if abs(t_corrs[i] - anchor_t) <= chord_tol_ms:
+                    cur.append(i)
+                    continue
+        chords.append([i])
+
+    # Initial per-chord quantization (all notes in a simultaneous chord share exact same grid & color)
+    chord_meta: List[Dict[str, Any]] = []
+    for grp in chords:
+        main_members = [j for j in grp if parsed_notes[j]["role"] == "main"]
+        ref_members = main_members if main_members else grp
+        c_t = float(np.median([t_corrs[j] for j in ref_members]))
+        c_m_abs = float(np.median([m_abs_list[j] for j in ref_members]))
+        c_mpm = float(np.median([mpm_list[j] for j in ref_members]))
+        m_idx = int(math.floor(c_m_abs + 1e-7))
+        raw_p = max(0.0, c_m_abs - m_idx)
+        carry, q_pos, subdiv = quantize_measure_pos(raw_p, measure_px=q_measure_px, allowed_divs=allowed_divs)
+        m_idx = max(0, m_idx + carry)
+        chord_meta.append({
+            "grp": grp,
+            "t": c_t,
+            "m_abs": c_m_abs,
+            "mpm": c_mpm,
+            "beat_id": int(math.floor((m_idx + q_pos) * 4.0 + 1e-6)),
+            "m_idx": m_idx,
+            "raw_p": raw_p,
+            "q_pos": q_pos,
+            "subdiv": int(subdiv),
+        })
+
+    # Step 2: Beat-level Binary (4/8/16/32/64) vs Triplet (12/24/48) context refinement,
+    # explicitly skipping 1-zure / flam pairs (6.5..25.0ms apart from an adjacent chord).
+    bin_divs = [d for d in (4, 8, 16, 32, 64) if d in allowed_divs]
+    tri_divs = [d for d in (4, 12, 24, 48) if d in allowed_divs]
+    if len(chord_meta) >= 3 and len(bin_divs) >= 3 and len(tri_divs) >= 2:
+        by_beat: Dict[int, List[int]] = {}
+        for ci, cm in enumerate(chord_meta):
+            by_beat.setdefault(cm["beat_id"], []).append(ci)
+
+        # Mark 1-zure / flam chords so contextual refinement never pulls intentional zures onto a wrong grid
+        is_zure_chord = [False] * len(chord_meta)
+        for ci in range(len(chord_meta)):
+            t_cur = chord_meta[ci]["t"]
+            if ci > 0 and 6.5 <= (t_cur - chord_meta[ci - 1]["t"]) <= 25.0:
+                is_zure_chord[ci] = True
+            if ci + 1 < len(chord_meta) and 6.5 <= (chord_meta[ci + 1]["t"] - t_cur) <= 25.0:
+                is_zure_chord[ci] = True
+
+        for b_id, c_idxs in by_beat.items():
+            # Count triplet (12/24/48) & binary (8/16/32) chords in current beat and +-1 neighbor beats
+            tri_in_beat = [ci for ci in c_idxs if chord_meta[ci]["subdiv"] in (12, 24, 48)]
+            bin_in_beat = [ci for ci in c_idxs if chord_meta[ci]["subdiv"] in (8, 16, 32)]
+            tri_neighbors = sum(
+                1
+                for nb in (b_id - 1, b_id + 1)
+                for ci in by_beat.get(nb, ())
+                if chord_meta[ci]["subdiv"] in (12, 24, 48)
+            )
+
+            # Case A: Lone isolated 24/48 triplet intruder inside a binary beat with zero triplet neighbors
+            if len(tri_in_beat) == 1 and len(bin_in_beat) >= 1 and tri_neighbors == 0:
+                ci = tri_in_beat[0]
+                cm = chord_meta[ci]
+                if (not is_zure_chord[ci]) and cm["subdiv"] in (24, 48):
+                    orig_m_idx = int(math.floor(cm["m_abs"] + 1e-7))
+                    c_b, q_b, d_b = quantize_measure_pos(cm["raw_p"], measure_px=q_measure_px, allowed_divs=bin_divs)
+                    if d_b in (8, 16, 32, 64):
+                        err_ms = abs((orig_m_idx + c_b + q_b) - cm["m_abs"]) * cm["mpm"]
+                        max_snap = 6.5 if cm["subdiv"] == 48 else 5.5
+                        if err_ms <= max_snap:
+                            cm["m_idx"] = max(0, orig_m_idx + c_b)
+                            cm["q_pos"] = q_b
+                            cm["subdiv"] = int(d_b)
+
+            # Case B: Genuine triplet beat (>= 2 triplet chords in beat) with a single slipped binary chord
+            elif len(tri_in_beat) >= 2 and len(bin_in_beat) == 1:
+                ci = bin_in_beat[0]
+                cm = chord_meta[ci]
+                if (not is_zure_chord[ci]) and cm["subdiv"] in (16, 32, 64):
+                    orig_m_idx = int(math.floor(cm["m_abs"] + 1e-7))
+                    c_t2, q_t2, d_t2 = quantize_measure_pos(cm["raw_p"], measure_px=q_measure_px, allowed_divs=tri_divs)
+                    if d_t2 in (12, 24, 48):
+                        err_ms = abs((orig_m_idx + c_t2 + q_t2) - cm["m_abs"]) * cm["mpm"]
+                        if err_ms <= 5.5:
+                            cm["m_idx"] = max(0, orig_m_idx + c_t2)
+                            cm["q_pos"] = q_t2
+                            cm["subdiv"] = int(d_t2)
+
+    # Map refined chord quantization back to each individual note
+    note_q: Dict[int, Tuple[int, float, float, int]] = {}
+    for cm in chord_meta:
+        for j in cm["grp"]:
+            note_q[j] = (cm["m_idx"], cm["raw_p"], cm["q_pos"], cm["subdiv"])
+
     subdiv_counts: Dict[str, int] = {}
     role_counts = {"main": 0, "side": 0, "trigger": 0, "long": 0}
     for idx, n in enumerate(parsed_notes):
         n["id"] = idx
-        t_corr = n["time_ms"] - float(local_drift[idx])
-        m_abs, local_mpm = time_to_m_abs(t_corr)
-        m_idx = int(math.floor(m_abs + 1e-7))
-        raw_p = max(0.0, m_abs - m_idx)
-        carry, q_pos, subdiv = quantize_measure_pos(raw_p, measure_px=q_measure_px, allowed_divs=allowed_divs)
-        m_idx = max(0, m_idx + carry)
+        t_corr = t_corrs[idx]
+        m_idx, raw_p, q_pos, subdiv = note_q[idx]
 
         dur_ms = max(0.0, n["end_time_ms"] - n["time_ms"])
         if n["kind"] == "long":
