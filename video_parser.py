@@ -873,17 +873,35 @@ def _detect_video_soflan_plateaus(
             segs[-1][2].append(grid_v[i])
 
     # Two-tier duration filter: >= 4.0% jumps need >= 0.55s (catches short 3-beat SOFLAN steps like 222->212->200),
-    # while subtle shifts (1.8%..4.0%) need >= 1.8s sustained (immune to tracking noise!).
+    # while subtle shifts (1.8%..4.0%) need >= 1.8s sustained — or >= 1.05s when raw `v_frame` inside the
+    # segment is dense and ultra-clean (IQR/med < 0.012), preserving crisp short subtle steps (e.g. 210->215)
+    # without risking false splits on noisy constant-BPM recordings.
     step_sec = step_fr / max(1.0, fps)
     min_pts_big = max(2, int(round(0.55 / step_sec)))
     min_pts_sub = max(5, int(round(1.80 / step_sec)))
+    min_pts_sub_clean = max(4, int(round(1.05 / step_sec)))
+
+    def _need_pts_for_seg(seg_item: List[Any], rel_d: float) -> int:
+        if rel_d >= 0.04:
+            return min_pts_big
+        fa_s = max(trim_t0, int(round(grid_t[seg_item[0]])))
+        fb_s = min(T_len, int(round(grid_t[seg_item[1]])) + step_fr)
+        if fb_s > fa_s:
+            vf_s = v_frame[fa_s:fb_s]
+            ok_s = vf_s[~np.isnan(vf_s)]
+            if len(ok_s) >= 15:
+                q25_s, q75_s = np.percentile(ok_s, [25, 75])
+                if (q75_s - q25_s) / max(1.0, float(np.median(ok_s))) < 0.012:
+                    return min_pts_sub_clean
+        return min_pts_sub
+
     merged: List[List[Any]] = []
     for s in segs:
         cur_v = float(np.median(s[2]))
         if merged:
             prev_v = float(np.median(merged[-1][2]))
             rel_diff = abs(cur_v - prev_v) / max(1.0, prev_v)
-            need_pts = min_pts_big if rel_diff >= 0.04 else min_pts_sub
+            need_pts = _need_pts_for_seg(s, rel_diff)
             if rel_diff < 0.018 or len(s[2]) < need_pts:
                 merged[-1][1] = s[1]
                 merged[-1][2].extend(s[2])
@@ -892,7 +910,7 @@ def _detect_video_soflan_plateaus(
 
     if len(merged) >= 2:
         rel0 = abs(float(np.median(merged[0][2])) - float(np.median(merged[1][2]))) / max(1.0, float(np.median(merged[1][2])))
-        need0 = min_pts_big if rel0 >= 0.04 else min_pts_sub
+        need0 = _need_pts_for_seg(merged[0], rel0)
         if len(merged[0][2]) < need0:
             merged[1][0] = merged[0][0]
             merged[1][2] = merged[0][2] + merged[1][2]
@@ -938,14 +956,37 @@ def _detect_video_soflan_plateaus(
                 f_bounds[idx_s] = max(f_lo, f_lo + best_j - 1)
 
     # Recompute ultra-clean, zero-blur plateau speed `v_i` strictly inside [f_bounds[i]+3 .. f_bounds[i+1]-3]
-    out: List[Tuple[float, float, float]] = []
-    for idx_s in range(K):
-        a_f, b_f = f_bounds[idx_s], f_bounds[idx_s + 1]
+    # and merge any adjacent plateaus whose refined speeds converge within < 1.8%.
+    def _clean_plat_v(a_f: int, b_f: int, fallback_v: float) -> float:
         pad = min(4, max(0, (b_f - a_f) // 8))
         sub = v_frame[a_f + pad : max(a_f + pad + 1, b_f - pad)]
         ok = sub[~np.isnan(sub)]
-        v_clean = float(np.median(ok)) if len(ok) >= 3 else float(np.median(merged[idx_s][2]))
-        out.append((a_f * (1000.0 / fps), b_f * (1000.0 / fps), v_clean))
+        return float(np.median(ok)) if len(ok) >= 3 else fallback_v
+
+    refined_plats: List[List[Any]] = []
+    for idx_s in range(K):
+        a_f, b_f = f_bounds[idx_s], f_bounds[idx_s + 1]
+        v_clean = _clean_plat_v(a_f, b_f, float(np.median(merged[idx_s][2])))
+        refined_plats.append([a_f, b_f, v_clean])
+
+    m_changed = True
+    while m_changed and len(refined_plats) >= 2:
+        m_changed = False
+        for idx_m in range(len(refined_plats) - 1):
+            a0, b0, v0 = refined_plats[idx_m]
+            a1, b1, v1 = refined_plats[idx_m + 1]
+            if abs(v1 - v0) / max(1.0, min(v0, v1)) < 0.018:
+                w0, w1 = max(1.0, float(b0 - a0)), max(1.0, float(b1 - a1))
+                v_fb = (v0 * w0 + v1 * w1) / (w0 + w1)
+                v_new = _clean_plat_v(a0, b1, v_fb)
+                refined_plats[idx_m] = [a0, b1, v_new]
+                refined_plats.pop(idx_m + 1)
+                m_changed = True
+                break
+
+    out: List[Tuple[float, float, float]] = [
+        (a_f * (1000.0 / fps), b_f * (1000.0 / fps), v_c) for a_f, b_f, v_c in refined_plats
+    ]
     return out
 
 
@@ -2068,6 +2109,19 @@ def extract_chart_from_video(
                 break
 
     if len(plateaus) >= 2:
+        # Build clean per-frame velocity signal `v_frame_s` from non-duplicate `dy_exact`
+        # so ramp detection can distinguish genuine continuous ramps from crisp 1-frame step SOFLANs & empty gaps.
+        v_frame_s = np.full(len(dy_exact), np.nan, dtype=np.float64)
+        last_u_s = -1
+        for t_s_i in range(trim_t0, min(trim_t1 + 1, len(dy_exact))):
+            if is_dup[t_s_i]:
+                continue
+            if last_u_s >= 0 and not np.isnan(dy_exact[t_s_i]) and dy_exact[t_s_i] > 0.5:
+                dt_u_s = t_s_i - last_u_s
+                if 1 <= dt_u_s <= 4:
+                    v_frame_s[t_s_i] = float(dy_exact[t_s_i]) / float(dt_u_s)
+            last_u_s = t_s_i
+
         # SOFLAN song: estimate base_bpm from a SINGLE contiguous plateau — NEVER pool disjoint plateaus
         # separated by a mid-song SOFLAN, because the intervening speed change shifts global beat phase
         # and would bend an exact integer BPM (e.g. Axium Crisis 170.0 -> 170.1 across its 85..95s slowdown)!
@@ -2144,135 +2198,336 @@ def extract_chart_from_video(
 
                 prev_ms_per_m = (60000.0 / soflan_segs[-1]["bpm"]) * 4.0
                 raw_m_abs = cur_m_abs + max(0.0, ps_ms - cur_t_ms) / prev_ms_per_m
-                # `ps_ms` is accurate to +-1 frame (+-16ms -> +-0.01 measure!), so nearest 1/8 beat is exact!
-                seg_start_m = max(cur_m_abs + 0.125, round(raw_m_abs * 8.0) / 8.0)
+                # Prefer exact quarter-beat (1/4-measure) transitions whenever within +-0.08 measure
+                # (DJMAX BPM changes overwhelmingly land on quarter-beats; avoiding spurious odd 1/8 snaps
+                # prevents half-beat phase inversion that shifts 1/12 triplets -> 1/48 and breaks e4 tracking!).
+                q4_m = max(cur_m_abs + 0.25, round(raw_m_abs * 4.0) / 4.0)
+                q8_m = max(cur_m_abs + 0.125, round(raw_m_abs * 8.0) / 8.0)
+                if abs(raw_m_abs - q4_m) <= 0.08:
+                    seg_start_m = q4_m
+                else:
+                    seg_start_m = q8_m
                 seg_start_t = cur_t_ms + (seg_start_m - cur_m_abs) * prev_ms_per_m
+
+                # If an odd 1/8-measure snap puts a plateau's notes half a beat off quarter-beat (`true_off`)
+                # while the nearest 1/4-measure snap aligns both quarter-beat and 1/16 phase cleanly, snap to 1/4!
+                if len(plat_notes) >= 10 and abs(((seg_start_m * 4.0) % 1.0) - 0.5) < 0.05:
+                    nb_chk = 60000.0 / bpm_i
+                    n16_chk = nb_chk * 0.25
+                    _, toff_chk = _estimate_bpm_and_offset(plat_notes, user_bpm=bpm_i)
+                    pts_q = np.array([float(n["time_ms"]) for n in plat_notes], dtype=np.float64)
+                    exp_q8 = seg_start_t + 0.5 * nb_chk
+                    qerr_8 = abs(((exp_q8 - toff_chk + nb_chk * 0.5) % nb_chk) - nb_chk * 0.5)
+                    if qerr_8 > 0.25 * nb_chk:
+                        best_q4_m, best_q4_t, best_q4_e = seg_start_m, seg_start_t, 1e9
+                        for dk4 in (0, -1, 1):
+                            cm4 = max(cur_m_abs + 0.25, q4_m + dk4 * 0.25)
+                            ct4 = cur_t_ms + (cm4 - cur_m_abs) * prev_ms_per_m
+                            qerr_4 = abs(((ct4 - toff_chk + nb_chk * 0.5) % nb_chk) - nb_chk * 0.5)
+                            if qerr_4 <= 0.15 * nb_chk:
+                                e16_4 = float(np.median(np.abs(((pts_q - ct4 + n16_chk * 0.5) % n16_chk) - n16_chk * 0.5)))
+                                if e16_4 <= 4.5 and e16_4 < best_q4_e:
+                                    best_q4_e = e16_4
+                                    best_q4_m = cm4
+                                    best_q4_t = ct4
+                        if best_q4_e <= 4.5:
+                            seg_start_m = best_q4_m
+                            seg_start_t = best_q4_t
 
                 # Ramp-recovery XMOD integral resolver: ONLY trigger when the notes in a long stable plateau
                 # (>=3s, >=12 notes) are genuinely OFF `seg_start_t`'s 1/16-beat grid (median |err16| > 4.2ms),
-                # which happens after a gradual acceleration/deceleration ramp (e.g. CRAVING, Krush, Marry me)!
-                # On crisp step-SOFLANs (e.g. Octet rule), median |err16| is ~0.5..2ms -> completely untouched!
+                # OR when an odd 1/8-measure snap inverted quarter-beat (`e4`) phase by half a beat.
+                # Distinguish genuine continuous ramps (real intermediate-velocity frames in `v_frame_s`)
+                # from crisp step-SOFLANs or empty-gap transitions so clean steps are NEVER shredded into micro-steps!
                 if (pe_ms - ps_ms) >= 3000.0 and len(plat_notes) >= 12:
                     new_beat_ms = 60000.0 / bpm_i
                     new_16_ms = new_beat_ms * 0.25
-                    new_eighth_ms = new_beat_ms * 0.5
                     frac_q = (seg_start_m * 4.0) % 1.0
                     expected_q_t = seg_start_t + ((1.0 - frac_q) % 1.0) * new_beat_ms
                     p_ts_chk = np.array([float(n["time_ms"]) for n in plat_notes], dtype=np.float64)
                     e16_chk = ((p_ts_chk - expected_q_t + new_16_ms * 0.5) % new_16_ms) - new_16_ms * 0.5
                     med_e16_existing = float(np.median(np.abs(e16_chk)))
-                    if med_e16_existing > 4.2:
-                        _, true_off = _estimate_bpm_and_offset(plat_notes, user_bpm=bpm_i)
-                        # Find the last stable pre-ramp plateau index `a_idx` (walk back over short ramp steps < 4s)
+                    _, true_off = _estimate_bpm_and_offset(plat_notes, user_bpm=bpm_i)
+                    q_err_existing = abs(((expected_q_t - true_off + new_beat_ms * 0.5) % new_beat_ms) - new_beat_ms * 0.5)
+                    half_beat_inverted = (frac_q > 0.01) and (q_err_existing > 0.25 * new_beat_ms)
+                    # Also detect a 1/16-measure quarter-beat phase shift (e.g. after an unsegmented <0.55s speed dip)
+                    # where `med_e16 == 0` hides the shift, <35% of notes land on 1/4 or 1/8, and `true_off` jumps
+                    # 1/8 alignment by >= +25% (preventing 1/12 triplets from cascading onto 1/48!).
+                    new_8_ms = new_beat_ms * 0.5
+                    e8_cur = np.abs(((p_ts_chk - expected_q_t + new_8_ms * 0.5) % new_8_ms) - new_8_ms * 0.5)
+                    e8_true = np.abs(((p_ts_chk - true_off + new_8_ms * 0.5) % new_8_ms) - new_8_ms * 0.5)
+                    frac8_cur = float(np.mean(e8_cur <= 6.0))
+                    frac8_true = float(np.mean(e8_true <= 6.0))
+                    q16_shifted = (q_err_existing >= 0.20 * new_beat_ms) and (frac8_cur < 0.35) and (frac8_true >= frac8_cur + 0.25)
+                    if med_e16_existing > 4.2 or half_beat_inverted or q16_shifted:
+                        # Find the last stable pre-ramp plateau index `a_idx` without walking back over crisp step plateaus!
                         a_idx = pi - 1
                         while a_idx > 0 and (plateaus[a_idx][1] - plateaus[a_idx][0]) < 4500.0:
+                            pa_s, pa_e, _pa_v = plateaus[a_idx]
+                            fa_a = max(trim_t0, int(round(pa_s * fps / 1000.0)) + 2)
+                            fb_a = min(len(v_frame_s), int(round(pa_e * fps / 1000.0)) - 2)
+                            vf_a = v_frame_s[fa_a:fb_a] if fb_a > fa_a else np.empty(0)
+                            vf_a_ok = vf_a[~np.isnan(vf_a)]
+                            is_flat_v = False
+                            if len(vf_a_ok) >= 8:
+                                q25_a, q75_a = np.percentile(vf_a_ok, [25, 75])
+                                if (q75_a - q25_a) / max(1.0, float(np.median(vf_a_ok))) < 0.025:
+                                    is_flat_v = True
+                            if is_flat_v:
+                                a_notes = [n for n in parsed_notes if (pa_s + 80.0) <= n["time_ms"] <= (pa_e - 60.0)]
+                                if len(a_notes) < 6:
+                                    break
+                                a_seg_chk = plat_seg_idx[a_idx] if a_idx < len(plat_seg_idx) else min(a_idx, len(soflan_segs) - 1)
+                                a_bpm_chk = float(soflan_segs[a_seg_chk]["bpm"])
+                                _, a_off_chk = _estimate_bpm_and_offset(a_notes, user_bpm=a_bpm_chk)
+                                a_16 = (60000.0 / max(1.0, a_bpm_chk)) * 0.25
+                                a_ts = np.array([float(n["time_ms"]) for n in a_notes], dtype=np.float64)
+                                a_e16 = np.abs(((a_ts - a_off_chk + a_16 * 0.5) % a_16) - a_16 * 0.5)
+                                if float(np.median(a_e16)) <= 3.5:
+                                    break
                             a_idx -= 1
-                        # Roll back `soflan_segs` & `detected_bpm_changes` to `a_idx` via exact `plat_seg_idx` mapping
-                        # and rebuild the ramp using the EXACT XMOD law: Delta_Measure = Integral(dy_exact) / px_per_meas!
+
                         a_seg_i = plat_seg_idx[a_idx] if a_idx < len(plat_seg_idx) else min(a_idx, len(soflan_segs) - 1)
                         anchor_seg = soflan_segs[a_seg_i]
                         anchor_bpm = float(anchor_seg["bpm"])
-                        # Only rebuild a continuous acceleration/deceleration ramp when BPM genuinely changed (>= 4%)!
-                        # Never hallucinate a fake ramp between two segments of the exact same BPM (e.g. 150 -> 150).
-                        if abs(bpm_i - anchor_bpm) / max(1.0, anchor_bpm) < 0.04:
-                            f_r1 = 0
-                            f_r0 = 0
-                        else:
+                        v_a = float(plateaus[a_idx][2])
+                        v_i = float(pv)
+                        v_dir = 1.0 if (v_i > v_a) else -1.0
+                        dv_abs = abs(v_i - v_a)
+                        v_lo_mid = min(v_a, v_i) + 0.15 * dv_abs
+                        v_hi_mid = max(v_a, v_i) - 0.15 * dv_abs
+                        f_chk0 = max(trim_t0, int(round((plateaus[a_idx][1] - 500.0) * fps / 1000.0)))
+                        f_chk1 = min(len(v_frame_s), int(round((ps_ms + 1500.0) * fps / 1000.0)))
+                        vf_mid_win = v_frame_s[f_chk0:f_chk1] if f_chk1 > f_chk0 else np.empty(0)
+                        mid_idx = np.where((~np.isnan(vf_mid_win)) & (vf_mid_win >= v_lo_mid) & (vf_mid_win <= v_hi_mid))[0]
+                        is_real_ramp = False
+                        if (
+                            med_e16_existing > 4.2
+                            and abs(bpm_i - anchor_bpm) / max(1.0, anchor_bpm) >= 0.04
+                            and len(mid_idx) >= 12
+                            and (float(mid_idx[-1] - mid_idx[0]) / max(1.0, fps)) >= 0.45
+                        ):
+                            # Require BOTH dense intermediate frames (>=50% of valid frames in span) AND
+                            # genuine monotonic velocity progression (rules out scattered step noise & flat intermediate steps!)
+                            span_vf = vf_mid_win[mid_idx[0] : mid_idx[-1] + 1]
+                            span_ok = span_vf[~np.isnan(span_vf)]
+                            if len(span_ok) >= 12 and (len(mid_idx) / float(len(span_ok))) >= 0.50:
+                                k_third = max(3, len(span_ok) // 3)
+                                v_first_med = float(np.median(span_ok[:k_third]))
+                                v_last_med = float(np.median(span_ok[-k_third:]))
+                                if ((v_last_med - v_first_med) * v_dir) >= 0.25 * dv_abs:
+                                    is_real_ramp = True
+
+                        if is_real_ramp:
+                            # Genuine continuous acceleration/deceleration ramp: locate exact ramp start/end from `v_frame_s`
                             anchor_mpm = (60000.0 / anchor_bpm) * 4.0
+                            f_s_lo = max(trim_t0, int(round(max(anchor_seg["start_ms"] + 200.0, plateaus[a_idx][1] - 1500.0) * fps / 1000.0)))
+                            f_s_hi = min(len(v_frame_s), int(round((ps_ms + 500.0) * fps / 1000.0)))
                             ramp_start_approx_ms = max(anchor_seg["start_ms"] + 200.0, plateaus[a_idx][1] - 1200.0)
+                            if f_s_hi > f_s_lo + 4:
+                                vf_st = v_frame_s[f_s_lo:f_s_hi]
+                                st_valid = np.where(~np.isnan(vf_st))[0]
+                                for vi_k in range(len(st_valid) - 2):
+                                    vals3 = vf_st[st_valid[vi_k : vi_k + 3]]
+                                    dev3 = ((vals3 - v_a) * v_dir) > (0.025 * v_a)
+                                    if int(dev3.sum()) >= 2:
+                                        f_dev_start = f_s_lo + int(st_valid[vi_k])
+                                        ramp_start_approx_ms = max(anchor_seg["start_ms"] + 200.0, f_dev_start * (1000.0 / fps) - 80.0)
+                                        break
                             m_ramp_0 = math.floor((anchor_seg["start_m"] + (ramp_start_approx_ms - anchor_seg["start_ms"]) / anchor_mpm) * 2.0) / 2.0
                             m_ramp_0 = max(anchor_seg["start_m"] + 0.5, m_ramp_0)
                             t_ramp_0 = anchor_seg["start_ms"] + (m_ramp_0 - anchor_seg["start_m"]) * anchor_mpm
 
-                            # Integrate actual `dy_exact` from `t_ramp_0` across the full ramp until plateau `pi` settles
+                            # Locate FIRST sustained settlement where `v_frame_s` stays within 2.5% of `v_i`
+                            # for 8 consecutive valid frames (immune to single-frame tracking glitches later in the plateau!).
                             t_scan_max = min(pe_ms - 200.0, ps_ms + 8000.0)
+                            f_e_lo = max(trim_t0, int(round(max(t_ramp_0, ps_ms - 500.0) * fps / 1000.0)))
+                            f_e_hi = min(len(v_frame_s), int(round(t_scan_max * fps / 1000.0)))
+                            t_v_settle: Optional[float] = None
+                            if f_e_hi > f_e_lo + 10:
+                                vf_en = v_frame_s[f_e_lo:f_e_hi]
+                                en_valid = np.where(~np.isnan(vf_en))[0]
+                                if len(en_valid) >= 8:
+                                    en_vals = vf_en[en_valid]
+                                    in_band = np.abs(en_vals - v_i) <= (0.025 * v_i)
+                                    run_ok = 0
+                                    for ei_k in range(len(in_band)):
+                                        if in_band[ei_k]:
+                                            run_ok += 1
+                                            if run_ok >= 8:
+                                                t_v_settle = (f_e_lo + int(en_valid[ei_k - 7])) * (1000.0 / fps)
+                                                break
+                                        else:
+                                            run_ok = 0
+
+                            # Integrate actual `dy_exact` from `t_ramp_0` across the full ramp until plateau `pi` settles
                             f_r0 = max(trim_t0, int(math.floor(t_ramp_0 * fps / 1000.0)) - 15)
                             f_r1 = min(trim_t1, int(math.ceil(t_scan_max * fps / 1000.0)))
-                        if f_r1 > f_r0 + 30:
-                            dy_r = dy_exact[f_r0 : f_r1 + 1].copy()
-                            # Guard against duplicate-frame 0.0 whose paired double-step frame was NaN
-                            for rk in range(len(dy_r)):
-                                if not np.isnan(dy_r[rk]) and dy_r[rk] < 0.2:
-                                    nxt = dy_r[rk + 1] if (rk + 1 < len(dy_r)) else np.nan
-                                    if np.isnan(nxt) or nxt < 1.35 * min(v_open, pv):
-                                        dy_r[rk] = np.nan
-                            nans_r = np.isnan(dy_r)
-                            if int((~nans_r).sum()) >= 15:
-                                idx_r = np.arange(len(dy_r), dtype=np.float64)
-                                dy_r[nans_r] = np.interp(idx_r[nans_r], idx_r[~nans_r], dy_r[~nans_r])
-                                S_r = np.cumsum(dy_r)
-                                px_per_meas = 4.0 * v_open * fps * (60.0 / float(eff_bpm))
-                                s_at_t0 = float(np.interp(t_ramp_0 * fps / 1000.0 - f_r0, idx_r, S_r))
-                                # Locate where the ramp has ACTUALLY finished settling onto plateau `pi`'s exact
-                                # `true_off` 1/16-beat grid (both leading note & p90 within +-4.0ms over next 1.5s)!
-                                t_probe_end = min(pe_ms - 100.0, ps_ms + 4000.0)
-                                t_chk = ps_ms
-                                while t_chk <= t_scan_max - 1500.0:
-                                    win_ns = [float(n["time_ms"]) for n in plat_notes if t_chk <= n["time_ms"] <= t_chk + 1500.0]
-                                    if len(win_ns) >= 4:
-                                        w_arr = np.array(win_ns, dtype=np.float64)
-                                        w_e16 = np.abs(((w_arr - true_off + new_16_ms * 0.5) % new_16_ms) - new_16_ms * 0.5)
-                                        if float(w_e16[0]) <= 4.0 and float(np.percentile(w_e16, 85)) <= 4.5:
-                                            t_probe_end = min(pe_ms - 100.0, t_chk + 400.0)
-                                            break
-                                    t_chk += 200.0
-                                s_at_end = float(np.interp(t_probe_end * fps / 1000.0 - f_r0, idx_r, S_r))
-                                dm_total = (s_at_end - s_at_t0) / max(1.0, px_per_meas)
-                                # Use 1/4-measure (1-beat) total span quantization so short odd-beat ramps
-                                # (e.g. 3-beat decel 185->175) never force 4 beats into 3 beats and overshoot BPM!
-                                n_q_steps = max(2, int(round(dm_total * 4.0)))
-                                dm_exact_m = n_q_steps * 0.25
-                                t_end_raw = float(np.interp(s_at_t0 + dm_exact_m * px_per_meas, S_r, idx_r) + f_r0) * (1000.0 / fps)
-                                m_end_exact = m_ramp_0 + dm_exact_m
-                                k_q_end = int(round((t_end_raw - true_off) / new_beat_ms))
-                                t_end_exact = true_off + k_q_end * new_beat_ms
-                                # Re-align `dm_exact_m` if `t_end_exact` snapped by ~1 beat relative to XMOD integral
-                                s_at_end_exact = float(np.interp(t_end_exact * fps / 1000.0 - f_r0, idx_r, S_r))
-                                n_q_aligned = max(2, int(round(((s_at_end_exact - s_at_t0) / max(1.0, px_per_meas)) * 4.0)))
-                                if abs(n_q_aligned - n_q_steps) == 1:
-                                    n_q_steps = n_q_aligned
+                            if f_r1 > f_r0 + 30:
+                                dy_r = dy_exact[f_r0 : f_r1 + 1].copy()
+                                # Guard against duplicate-frame 0.0 whose paired double-step frame was NaN
+                                for rk in range(len(dy_r)):
+                                    if not np.isnan(dy_r[rk]) and dy_r[rk] < 0.2:
+                                        nxt = dy_r[rk + 1] if (rk + 1 < len(dy_r)) else np.nan
+                                        if np.isnan(nxt) or nxt < 1.35 * min(v_open, pv):
+                                            dy_r[rk] = np.nan
+                                nans_r = np.isnan(dy_r)
+                                if int((~nans_r).sum()) >= 15:
+                                    idx_r = np.arange(len(dy_r), dtype=np.float64)
+                                    dy_r[nans_r] = np.interp(idx_r[nans_r], idx_r[~nans_r], dy_r[~nans_r])
+                                    S_r = np.cumsum(dy_r)
+                                    px_per_meas = 4.0 * v_open * fps * (60.0 / float(eff_bpm))
+                                    s_at_t0 = float(np.interp(t_ramp_0 * fps / 1000.0 - f_r0, idx_r, S_r))
+                                    # Locate where the ramp has ACTUALLY finished settling onto plateau `pi`'s exact
+                                    # `true_off` 1/16-beat grid, using `t_v_settle` strictly as an upper cap (never pushing `t_chk` late!).
+                                    t_probe_cap = min(pe_ms - 100.0, max(ps_ms + 600.0, t_v_settle + 600.0)) if t_v_settle is not None else min(pe_ms - 100.0, ps_ms + 4000.0)
+                                    t_probe_end = t_probe_cap
+                                    t_chk = ps_ms
+                                    while t_chk <= min(t_scan_max - 1500.0, t_probe_cap):
+                                        win_ns = [float(n["time_ms"]) for n in plat_notes if t_chk <= n["time_ms"] <= t_chk + 1500.0]
+                                        if len(win_ns) >= 4:
+                                            w_arr = np.array(win_ns, dtype=np.float64)
+                                            w_e16 = np.abs(((w_arr - true_off + new_16_ms * 0.5) % new_16_ms) - new_16_ms * 0.5)
+                                            if float(w_e16[0]) <= 4.0 and float(np.percentile(w_e16, 85)) <= 4.5:
+                                                t_probe_end = min(t_probe_cap, t_chk + 400.0)
+                                                break
+                                        t_chk += 200.0
+                                    s_at_end = float(np.interp(t_probe_end * fps / 1000.0 - f_r0, idx_r, S_r))
+                                    dm_total = (s_at_end - s_at_t0) / max(1.0, px_per_meas)
+                                    # Use 1/4-measure (1-beat) total span quantization so short odd-beat ramps
+                                    # (e.g. 3-beat decel 185->175) never force 4 beats into 3 beats and overshoot BPM!
+                                    n_q_steps = max(2, int(round(dm_total * 4.0)))
                                     dm_exact_m = n_q_steps * 0.25
+                                    t_end_raw = float(np.interp(s_at_t0 + dm_exact_m * px_per_meas, S_r, idx_r) + f_r0) * (1000.0 / fps)
                                     m_end_exact = m_ramp_0 + dm_exact_m
-                                # Build 0.5-measure chunk widths (with one trailing 0.25-measure chunk if odd)
-                                chunk_ms: List[float] = [0.5] * (n_q_steps // 2)
-                                if n_q_steps % 2 == 1:
-                                    chunk_ms.append(0.25)
-                                s_span = max(1.0, s_at_end_exact - s_at_t0)
-                                step_ts = [t_ramp_0]
-                                m_acc_f = 0.0
-                                for cm in chunk_ms[:-1]:
-                                    m_acc_f += cm
-                                    s_target = s_at_t0 + s_span * (m_acc_f / dm_exact_m)
-                                    tk_ms = float(np.interp(s_target, S_r, idx_r) + f_r0) * (1000.0 / fps)
-                                    step_ts.append(tk_ms)
-                                step_ts.append(t_end_exact)
+                                    k_q_end = int(round((t_end_raw - true_off) / new_beat_ms))
+                                    t_end_exact = true_off + k_q_end * new_beat_ms
+                                    # Re-align `dm_exact_m` if `t_end_exact` snapped by ~1 beat relative to XMOD integral
+                                    s_at_end_exact = float(np.interp(t_end_exact * fps / 1000.0 - f_r0, idx_r, S_r))
+                                    n_q_aligned = max(2, int(round(((s_at_end_exact - s_at_t0) / max(1.0, px_per_meas)) * 4.0)))
+                                    if abs(n_q_aligned - n_q_steps) == 1:
+                                        n_q_steps = n_q_aligned
+                                        dm_exact_m = n_q_steps * 0.25
+                                        m_end_exact = m_ramp_0 + dm_exact_m
+                                    # Build 0.5-measure chunk widths (with one trailing 0.25-measure chunk if odd)
+                                    chunk_ms: List[float] = [0.5] * (n_q_steps // 2)
+                                    if n_q_steps % 2 == 1:
+                                        chunk_ms.append(0.25)
+                                    s_span = max(1.0, s_at_end_exact - s_at_t0)
+                                    step_ts = [t_ramp_0]
+                                    m_acc_f = 0.0
+                                    for cm in chunk_ms[:-1]:
+                                        m_acc_f += cm
+                                        s_target = s_at_t0 + s_span * (m_acc_f / dm_exact_m)
+                                        tk_ms = float(np.interp(s_target, S_r, idx_r) + f_r0) * (1000.0 / fps)
+                                        step_ts.append(tk_ms)
+                                    step_ts.append(t_end_exact)
 
-                                # Trim previous coarse ramp segments after `a_seg_i`
-                                soflan_segs = soflan_segs[: a_seg_i + 1]
-                                detected_bpm_changes = [bc for bc in detected_bpm_changes if bc["measure"] <= anchor_seg["start_m"] + 1e-6]
+                                    # Trim previous coarse ramp segments after `a_seg_i`
+                                    soflan_segs = soflan_segs[: a_seg_i + 1]
+                                    detected_bpm_changes = [bc for bc in detected_bpm_changes if bc["measure"] <= anchor_seg["start_m"] + 1e-6]
 
-                                # Emit piecewise ramp steps with strict running-clock continuity
-                                # so reconstructing timestamps from `detected_bpm_changes` alone hits `t_end_exact` at 0.00ms.
-                                seg_t_acc = t_ramp_0
-                                m_k = m_ramp_0
-                                for sk, cm in enumerate(chunk_ms):
-                                    dt_k = step_ts[sk + 1] - seg_t_acc
-                                    if dt_k <= 60.0:
+                                    # Emit piecewise ramp steps with strict running-clock continuity
+                                    # so reconstructing timestamps from `detected_bpm_changes` alone hits `t_end_exact` at 0.00ms.
+                                    seg_t_acc = t_ramp_0
+                                    m_k = m_ramp_0
+                                    for sk, cm in enumerate(chunk_ms):
+                                        dt_k = step_ts[sk + 1] - seg_t_acc
+                                        if dt_k <= 60.0:
+                                            seg_t_acc += (cm * 240000.0) / float(soflan_segs[-1]["bpm"])
+                                            m_k += cm
+                                            continue
+                                        prec = 2 if (sk == len(chunk_ms) - 1) else 1
+                                        bpm_k = float(round((cm * 240000.0) / dt_k, prec))
+                                        bpm_k = max(20.0, min(400.0, bpm_k))
+                                        thresh = 0.3 if (sk == len(chunk_ms) - 1) else 1.2
+                                        if abs(bpm_k - soflan_segs[-1]["bpm"]) >= thresh:
+                                            soflan_segs.append({"start_ms": seg_t_acc, "start_m": m_k, "bpm": bpm_k})
+                                            detected_bpm_changes.append({"measure": round(float(m_k), 4), "bpm": bpm_k})
                                         seg_t_acc += (cm * 240000.0) / float(soflan_segs[-1]["bpm"])
                                         m_k += cm
-                                        continue
-                                    prec = 2 if (sk == len(chunk_ms) - 1) else 1
-                                    bpm_k = float(round((cm * 240000.0) / dt_k, prec))
-                                    bpm_k = max(20.0, min(400.0, bpm_k))
-                                    thresh = 0.3 if (sk == len(chunk_ms) - 1) else 1.2
-                                    if abs(bpm_k - soflan_segs[-1]["bpm"]) >= thresh:
-                                        soflan_segs.append({"start_ms": seg_t_acc, "start_m": m_k, "bpm": bpm_k})
-                                        detected_bpm_changes.append({"measure": round(float(m_k), 4), "bpm": bpm_k})
-                                    seg_t_acc += (cm * 240000.0) / float(soflan_segs[-1]["bpm"])
-                                    m_k += cm
 
-                                seg_start_m = m_end_exact
-                                seg_start_t = seg_t_acc
+                                    seg_start_m = m_end_exact
+                                    seg_start_t = seg_t_acc
+                        else:
+                            # NOT a continuous ramp (crisp step or empty-gap transition): NEVER shred into 0.5m micro-steps!
+                            # 1) First test nearby 1/4-measure snaps (+-2 beats) around `raw_m_abs` requiring BOTH
+                            #    1/16 alignment (<=3.5ms) AND quarter-beat phase alignment (`q_err <= 0.15 * beat`).
+                            best_m_snap, best_t_snap, best_e16_snap = seg_start_m, seg_start_t, 1e9
+                            base_4 = round(raw_m_abs * 4.0) / 4.0
+                            cand_list = [max(cur_m_abs + 0.25, base_4 + dk * 0.25) for dk in (0, -1, 1, -2, 2)]
+                            cand_list += [max(cur_m_abs + 0.125, base_4 + dk * 0.125) for dk in (-1, 1)]
+                            for cand_m in cand_list:
+                                cand_t = cur_t_ms + (cand_m - cur_m_abs) * prev_ms_per_m
+                                frac_c = (cand_m * 4.0) % 1.0
+                                exp_q_c = cand_t + ((1.0 - frac_c) % 1.0) * new_beat_ms
+                                q_err_c = abs(((exp_q_c - true_off + new_beat_ms * 0.5) % new_beat_ms) - new_beat_ms * 0.5)
+                                if q_err_c > 0.15 * new_beat_ms:
+                                    continue
+                                e16_c = np.abs(((p_ts_chk - exp_q_c + new_16_ms * 0.5) % new_16_ms) - new_16_ms * 0.5)
+                                med_c = float(np.median(e16_c))
+                                pen_c = 0.0 if frac_c < 0.01 else 0.5
+                                if med_c + pen_c < best_e16_snap:
+                                    best_e16_snap = med_c + pen_c
+                                    best_m_snap = cand_m
+                                    best_t_snap = cand_t
+                            if best_e16_snap <= 3.5:
+                                seg_start_m = best_m_snap
+                                seg_start_t = best_t_snap
+                            else:
+                                # 2) If transitioning across an empty gap (>= 0.5s with zero notes near the boundary,
+                                # e.g. silent tempo change or pause), bridge ONLY that empty gap with a single
+                                # continuous-clock segment so active notes land on `true_off` at 0.00ms!
+                                first_plat_t = float(plat_notes[0]["time_ms"])
+                                win_lo_g = max(cur_t_ms, ps_ms - 2500.0)
+                                win_hi_g = first_plat_t + 100.0
+                                gap_ts = sorted(float(n["time_ms"]) for n in parsed_notes if win_lo_g <= float(n["time_ms"]) <= win_hi_g)
+                                best_gap_ms = 0.0
+                                gap_t0, gap_t1 = cur_t_ms, first_plat_t
+                                if len(gap_ts) >= 2:
+                                    for gi in range(len(gap_ts) - 1):
+                                        dg = gap_ts[gi + 1] - gap_ts[gi]
+                                        if dg > best_gap_ms:
+                                            best_gap_ms = dg
+                                            gap_t0, gap_t1 = gap_ts[gi], gap_ts[gi + 1]
+                                else:
+                                    prev_note_ts = [float(n["time_ms"]) for n in parsed_notes if float(n["time_ms"]) < first_plat_t - 1.0]
+                                    last_prev_t = prev_note_ts[-1] if prev_note_ts else cur_t_ms
+                                    best_gap_ms = first_plat_t - last_prev_t
+                                    gap_t0, gap_t1 = last_prev_t, first_plat_t
+                                if best_gap_ms >= 500.0:
+                                    m_after_last = cur_m_abs + max(0.0, gap_t0 - cur_t_ms) / prev_ms_per_m
+                                    m_gap_0 = max(cur_m_abs + 0.25, math.ceil((m_after_last + 1e-4) * 4.0) / 4.0)
+                                    t_gap_0 = cur_t_ms + (m_gap_0 - cur_m_abs) * prev_ms_per_m
+                                    k_b_end = int(math.floor((gap_t1 - 10.0 - true_off) / new_beat_ms))
+                                    t_gap_1 = true_off + k_b_end * new_beat_ms
+                                    dt_gap = t_gap_1 - t_gap_0
+                                    if dt_gap >= 250.0:
+                                        dm_gap = max(0.25, round((dt_gap / prev_ms_per_m) * 4.0) / 4.0)
+                                        bpm_bridge = float(round((dm_gap * 240000.0) / dt_gap, 2))
+                                        if 20.0 <= bpm_bridge <= 400.0:
+                                            t_no_bridge = t_gap_0 + (dm_gap * 240000.0) / float(soflan_segs[-1]["bpm"])
+                                            if abs(t_no_bridge - t_gap_1) > 2.5 and abs(bpm_bridge - soflan_segs[-1]["bpm"]) >= 0.05:
+                                                soflan_segs.append({"start_ms": t_gap_0, "start_m": m_gap_0, "bpm": bpm_bridge})
+                                                detected_bpm_changes.append({"measure": round(float(m_gap_0), 4), "bpm": bpm_bridge})
+                                            seg_start_m = m_gap_0 + dm_gap
+                                            seg_start_t = t_gap_0 + (dm_gap * 240000.0) / float(soflan_segs[-1]["bpm"])
+                                elif q16_shifted and (seg_start_m - 0.25) >= (cur_m_abs + 0.25 - 1e-6):
+                                    # 3) Single 1-beat transition bridge absorbing a brief unsegmented speed dip
+                                    # right before `seg_start_m` so the plateau locks onto `true_off` at 0.00ms!
+                                    m_br0 = seg_start_m - 0.25
+                                    t_br0 = cur_t_ms + (m_br0 - cur_m_abs) * prev_ms_per_m
+                                    dt_shift = ((true_off - expected_q_t + new_beat_ms * 0.5) % new_beat_ms) - new_beat_ms * 0.5
+                                    dt_br = (seg_start_t + dt_shift) - t_br0
+                                    if dt_br >= 120.0:
+                                        bpm_br = float(round((0.25 * 240000.0) / dt_br, 2))
+                                        if 20.0 <= bpm_br <= 400.0 and abs(bpm_br - soflan_segs[-1]["bpm"]) >= 0.5:
+                                            soflan_segs.append({"start_ms": t_br0, "start_m": m_br0, "bpm": bpm_br})
+                                            detected_bpm_changes.append({"measure": round(float(m_br0), 4), "bpm": bpm_br})
+                                            seg_start_t = t_br0 + (0.25 * 240000.0) / bpm_br
+                                elif best_e16_snap < med_e16_existing - 1.0:
+                                    seg_start_m = best_m_snap
+                                    seg_start_t = best_t_snap
 
                 if abs(bpm_i - soflan_segs[-1]["bpm"]) >= 1.0:
                     detected_bpm_changes.append({"measure": round(float(seg_start_m), 4), "bpm": float(bpm_i)})
@@ -2301,34 +2556,101 @@ def extract_chart_from_video(
             mpm = (60000.0 / seg["bpm"]) * 4.0
             return seg["start_ms"] + (m_abs_val - seg["start_m"]) * mpm
 
-        # Re-lock subtle post-SOFLAN phase offsets (+-3.5..18ms) after brief 1-beat flash dips/ramps
-        # using strict quarter-beat (1/4) circular mode tracking (never aliases 1/8, 1/12, 1/16, or 1-zures!)
+        # Re-lock post-SOFLAN phase offsets (e.g. half-speed `y_judge_ds` parallax or brief step-boundary
+        # phase offsets) strictly WITHIN each `soflan_segs` segment (never crossing BPM boundaries!):
+        # 1) Per-segment coherent `e16` circular-mode lock (handles short & offbeat 0.5x plateaus safely
+        #    while preserving real 1-zures / 1/48 / 1/64 via tight >=65% cluster coherence).
+        # 2) Segment-bounded sliding `e4` mode tracking for any remaining long-segment capture clock drift.
         note_ts_arr = np.array([float(n["time_ms"]) for n in parsed_notes], dtype=np.float64)
         local_drift = np.zeros(len(parsed_notes), dtype=np.float64)
-        if len(note_ts_arr) >= 16:
-            e4_arr = np.zeros(len(note_ts_arr), dtype=np.float64)
-            cap_arr = np.zeros(len(note_ts_arr), dtype=np.float64)
+        if len(note_ts_arr) >= 6:
+            seg_ids = np.zeros(len(note_ts_arr), dtype=np.int32)
+            seg_groups: Dict[int, List[int]] = {}
             for idx_d, t_v in enumerate(note_ts_arr):
-                ma_d, mpm_d = time_to_m_abs(float(t_v))
-                b4_d = mpm_d * 0.25
-                e4_arr[idx_d] = (((ma_d * 4.0 + 0.5) % 1.0) - 0.5) * b4_d
-                cap_arr[idx_d] = min(18.0, b4_d * 0.14)
-            for idx_d in range(len(note_ts_arr)):
-                t_c = note_ts_arr[idx_d]
-                lo = int(np.searchsorted(note_ts_arr, t_c - 2500.0, side="left"))
-                hi = int(np.searchsorted(note_ts_arr, t_c + 2500.0, side="right"))
-                win_e4 = e4_arr[lo:hi]
-                cand = win_e4[np.abs(win_e4) <= cap_arr[idx_d]]
-                if len(cand) >= 5:
-                    best_c = 0
-                    best_d = 0.0
-                    for v0 in cand:
-                        inl = cand[np.abs(cand - v0) <= 4.5]
-                        if len(inl) > best_c:
-                            best_c = len(inl)
-                            best_d = float(np.median(inl))
-                    if best_c >= 5 and abs(best_d) >= 3.5:
-                        local_drift[idx_d] = best_d
+                sid = 0
+                for s_i, s_c in enumerate(soflan_segs):
+                    if t_v >= s_c["start_ms"] - 1e-3:
+                        sid = s_i
+                    else:
+                        break
+                seg_ids[idx_d] = sid
+                seg_groups.setdefault(sid, []).append(idx_d)
+
+            locked_segs: set = set()
+            for sid, idxs in seg_groups.items():
+                if len(idxs) < 6:
+                    continue
+                mpm_s = (60000.0 / float(soflan_segs[sid]["bpm"])) * 4.0
+                s16_s = mpm_s / 16.0
+                ma_seg = np.empty(len(idxs), dtype=np.float64)
+                for k_i, idx_d in enumerate(idxs):
+                    ma_d, _ = time_to_m_abs(float(note_ts_arr[idx_d]))
+                    ma_seg[k_i] = ma_d
+
+                def _try_seg_phase_lock(div_n: float, period_ms: float, min_frac: float, max_iqr: float, cap_ms: float) -> Optional[float]:
+                    err_seg = (((ma_seg * div_n + 0.5) % 1.0) - 0.5) * period_ms
+                    best_c_l = 0
+                    best_d_l = 0.0
+                    for v0 in err_seg:
+                        diffs = ((err_seg - v0 + period_ms * 0.5) % period_ms) - period_ms * 0.5
+                        inl_m = np.abs(diffs) <= 4.5
+                        cnt = int(inl_m.sum())
+                        if cnt > best_c_l:
+                            best_c_l = cnt
+                            cand_d = float(v0 + np.median(diffs[inl_m]))
+                            best_d_l = ((cand_d + period_ms * 0.5) % period_ms) - period_ms * 0.5
+                    frac_l = best_c_l / float(len(idxs))
+                    if frac_l >= min_frac and 3.0 <= abs(best_d_l) <= cap_ms:
+                        inl_diffs = ((err_seg - best_d_l + period_ms * 0.5) % period_ms) - period_ms * 0.5
+                        inl_vals = inl_diffs[np.abs(inl_diffs) <= 4.5]
+                        iqr_l = float(np.percentile(inl_vals, 75) - np.percentile(inl_vals, 25)) if len(inl_vals) >= 4 else 0.0
+                        if frac_l >= (min_frac + 0.05) or iqr_l <= max_iqr:
+                            return best_d_l
+                    return None
+
+                # Try 1/16-measure coherent lock first; allow wider cap (up to 0.45*s16) only on large ultra-tight segments
+                cap_16_hi = min(28.0, 0.45 * s16_s) if len(idxs) >= 12 else min(28.0, 0.35 * s16_s)
+                d_lock = _try_seg_phase_lock(16.0, s16_s, 0.65, 4.5, min(28.0, 0.35 * s16_s))
+                if d_lock is None and cap_16_hi > min(28.0, 0.35 * s16_s) + 0.5:
+                    d_lock = _try_seg_phase_lock(16.0, s16_s, 0.75, 4.0, cap_16_hi)
+                # On slow / 0.5x plateaus (s16 >= 100ms, i.e. BPM <= 150), standard 16th-note streams become 1/32
+                # notes (~67ms spacing), so also test coherent 1/32-measure phase lock!
+                if d_lock is None and s16_s >= 100.0:
+                    s32_s = mpm_s / 32.0
+                    d_lock = _try_seg_phase_lock(32.0, s32_s, 0.72, 4.0, min(24.0, 0.35 * s32_s))
+                if d_lock is not None:
+                    for idx_d in idxs:
+                        local_drift[idx_d] = d_lock
+                    locked_segs.add(sid)
+
+            if len(note_ts_arr) >= 16:
+                e4_arr = np.zeros(len(note_ts_arr), dtype=np.float64)
+                cap_arr = np.zeros(len(note_ts_arr), dtype=np.float64)
+                for idx_d, t_v in enumerate(note_ts_arr):
+                    ma_d, mpm_d = time_to_m_abs(float(t_v))
+                    b4_d = mpm_d * 0.25
+                    e4_arr[idx_d] = (((ma_d * 4.0 + 0.5) % 1.0) - 0.5) * b4_d
+                    cap_arr[idx_d] = min(18.0, b4_d * 0.14)
+                for sid, idxs in seg_groups.items():
+                    if sid in locked_segs or len(idxs) < 5:
+                        continue
+                    seg_lo_i, seg_hi_i = idxs[0], idxs[-1] + 1
+                    for idx_d in idxs:
+                        t_c = note_ts_arr[idx_d]
+                        lo = max(seg_lo_i, int(np.searchsorted(note_ts_arr, t_c - 2500.0, side="left")))
+                        hi = min(seg_hi_i, int(np.searchsorted(note_ts_arr, t_c + 2500.0, side="right")))
+                        win_e4 = e4_arr[lo:hi]
+                        cand = win_e4[np.abs(win_e4) <= cap_arr[idx_d]]
+                        if len(cand) >= 5:
+                            best_c = 0
+                            best_d = 0.0
+                            for v0 in cand:
+                                inl = cand[np.abs(cand - v0) <= 4.5]
+                                if len(inl) > best_c:
+                                    best_c = len(inl)
+                                    best_d = float(np.median(inl))
+                            if best_c >= 5 and abs(best_d) >= 3.5:
+                                local_drift[idx_d] = best_d
         vid_max_div = min(32, max_subdivision) if fps < 55.0 else max_subdivision
         allowed_divs = [d for d in [4, 8, 12, 16, 24, 32, 48, 64] if d <= vid_max_div]
         q_measure_px = 180.0
