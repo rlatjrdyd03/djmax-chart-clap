@@ -3313,47 +3313,54 @@ def extract_chart_from_video(
             cur_m_abs = seg_start_m
 
         # Surgical In-Game Horizontal Barline Hybrid Tracker (runs only on SOFLAN videos;
-        # automatically falls back to Run 5 note-velocity segments when barlines fail the gate).
-        bar_tracks, bar_ref_hp, bar_noise_mad = _extract_barlines_fast(
-            lanes_arr,
-            diffs_main,
-            lane_bgs,
-            gaps_arr,
-            lane_keys,
-            bg_slice_idx,
-            trim_t0,
-            trim_t1,
-            y_scan_lim,
-            y_judge_ds,
-            fps,
-            v_nom,
-            S_pw=S_pw,
-            S_pw_idx=S_pw_idx,
-        )
-        (
-            barline_hybrid_active,
-            barline_count,
-            eff_bpm,
-            eff_offset,
-            soflan_segs,
-            detected_bpm_changes,
-            barline_local_drift,
-            barline_locked_segs,
-            barline_ops,
-        ) = _apply_surgical_barline_hybrid(
-            bar_tracks,
-            bar_ref_hp,
-            bar_noise_mad,
-            fps,
-            parsed_notes,
-            eff_bpm,
-            eff_offset,
-            soflan_segs,
-            detected_bpm_changes,
-            user_base_bpm=base_bpm,
-            S_pw=S_pw,
-            S_pw_idx=S_pw_idx,
-        )
+        # automatically falls back to Run 5 note-velocity segments when barlines fail the gate or error).
+        try:
+            bar_tracks, bar_ref_hp, bar_noise_mad = _extract_barlines_fast(
+                lanes_arr,
+                diffs_main,
+                lane_bgs,
+                gaps_arr,
+                lane_keys,
+                bg_slice_idx,
+                trim_t0,
+                trim_t1,
+                y_scan_lim,
+                y_judge_ds,
+                fps,
+                v_nom,
+                S_pw=S_pw,
+                S_pw_idx=S_pw_idx,
+            )
+            (
+                barline_hybrid_active,
+                barline_count,
+                eff_bpm,
+                eff_offset,
+                soflan_segs,
+                detected_bpm_changes,
+                barline_local_drift,
+                barline_locked_segs,
+                barline_ops,
+            ) = _apply_surgical_barline_hybrid(
+                bar_tracks,
+                bar_ref_hp,
+                bar_noise_mad,
+                fps,
+                parsed_notes,
+                eff_bpm,
+                eff_offset,
+                soflan_segs,
+                detected_bpm_changes,
+                user_base_bpm=base_bpm,
+                S_pw=S_pw,
+                S_pw_idx=S_pw_idx,
+            )
+        except Exception:
+            barline_hybrid_active = False
+            barline_count = 0
+            barline_local_drift = np.zeros(len(parsed_notes), dtype=np.float64)
+            barline_locked_segs = set()
+            barline_ops = ["FALLBACK:exception"]
 
         def time_to_m_abs(t_ms: float) -> Tuple[float, float]:
             seg = soflan_segs[0]
