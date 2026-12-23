@@ -18,6 +18,23 @@
     192: "#9aa2b0",
   };
 
+  const SUBDIV_SIMPLE_COLORS = {
+    4: "#e25252",
+    8: "#4890e4",
+    12: "#9e6ce0",
+    16: "#e8c438",
+    24: "#9e6ce0",
+    32: "#9aa2b0",
+    48: "#9e6ce0",
+    64: "#9aa2b0",
+    192: "#9aa2b0",
+  };
+
+  function getSubdivColor(subdiv, mode) {
+    const pal = mode === "subdivision_simple" ? SUBDIV_SIMPLE_COLORS : SUBDIV_COLORS;
+    return pal[subdiv] || "#9aa2b0";
+  }
+
   const LANE_LAYOUTS = {
     "4B": [
       { id: "SL", role: "side", w: 34 },
@@ -884,8 +901,8 @@
       if (!lb) continue;
 
       const yHead = posToY(nmStart, nt);
-      const col = state.colorMode === "subdivision"
-        ? (SUBDIV_COLORS[n.subdivision] || "#b4bac4")
+      const col = (state.colorMode === "subdivision" || state.colorMode === "subdivision_simple")
+        ? getSubdivColor(n.subdivision, state.colorMode)
         : djmaxKeyColor(state.mode, n.lane);
 
       if (n.kind === "long" && et > nt + 1) {
@@ -932,7 +949,7 @@
 
       if (activeSubs.length > 0) {
         const finest = Math.max(...activeSubs);
-        const sc = SUBDIV_COLORS[finest] || SUBDIV_COLORS[192];
+        const sc = getSubdivColor(finest, state.colorMode);
         ctx.fillStyle = "#1c1f25";
         ctx.fillRect(hudX, 48, 92, 22);
         ctx.fillStyle = sc;
@@ -940,24 +957,32 @@
         ctx.fillText(finest >= 192 ? "기타 BEAT" : `1/${finest} BEAT`, hudX + 9, 63);
       }
 
-      if (state.colorMode === "subdivision") {
+      if (state.colorMode === "subdivision" || state.colorMode === "subdivision_simple") {
         ctx.font = "11px Pretendard, Malgun Gothic, sans-serif";
         ctx.fillStyle = "#7a808c";
         ctx.fillText("박자 색상 기준", hudX, 94);
-        const items = [
-          [4, "1/4 정박"],
-          [8, "1/8 엇박"],
-          [12, "1/12 3연음"],
-          [16, "1/16"],
-          [24, "1/24 6연음"],
-          [32, "1/32"],
-          [48, "1/48 12연음"],
-          [64, "1/64"],
-          [192, "기타 (그 외)"],
-        ];
+        const items = state.colorMode === "subdivision_simple"
+          ? [
+              [4, "1/4 정박"],
+              [8, "1/8 엇박"],
+              [16, "1/16"],
+              [12, "3연음 (12/24/48)"],
+              [192, "고속·즈레 (32+)"],
+            ]
+          : [
+              [4, "1/4 정박"],
+              [8, "1/8 엇박"],
+              [12, "1/12 3연음"],
+              [16, "1/16"],
+              [24, "1/24 6연음"],
+              [32, "1/32"],
+              [48, "1/48 12연음"],
+              [64, "1/64"],
+              [192, "기타 (그 외)"],
+            ];
         items.forEach(([d, txt], i) => {
           const ry = 110 + i * 19;
-          ctx.fillStyle = SUBDIV_COLORS[d];
+          ctx.fillStyle = getSubdivColor(d, state.colorMode);
           ctx.fillRect(hudX, ry - 8, 10, 8);
           ctx.fillStyle = "#adb3bf";
           ctx.fillText(txt, hudX + 16, ry);
@@ -1910,7 +1935,9 @@
       if (!res.ok) throw new Error(data.detail || "평면 채보 렌더 실패");
       if (data.columns) state.columnsOverlay = data.columns;
       await loadChartImageElement(`${data.plane_chart_url}?t=${Date.now()}`, true);
-      const label = state.colorMode === "djmax" ? "디맥 건반 색상" : "박자 단위 색상";
+      const label = state.colorMode === "djmax"
+        ? "디맥 건반 색상"
+        : (state.colorMode === "subdivision_simple" ? "박자 단순화 (5색)" : "박자 단위 색상");
       setStatus(`채보 색상을 [${label}]으로 변경했습니다.`);
     } catch (err) {
       el.lblImageInfo.textContent = prevText;

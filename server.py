@@ -444,7 +444,7 @@ async def api_render_plane_preview(request: Request) -> JSONResponse:
         raise HTTPException(status_code=400, detail="채보 노트가 없습니다.")
     mode = str(body.get("mode", "4B")).upper()
     color_mode = str(body.get("color_mode", "djmax"))
-    if color_mode not in ("djmax", "subdivision"):
+    if color_mode not in ("djmax", "subdivision", "subdivision_simple"):
         color_mode = "djmax"
     parsed_like = {
         "mode": mode,
@@ -820,7 +820,7 @@ async def api_library_save(request: Request) -> JSONResponse:
     bpm_changes = body.get("bpm_changes") or []
     total_measures = int(body.get("total_measures") or max((int(n.get("measure", 0)) + 1 for n in notes), default=1))
     plane_color_mode = str(body.get("plane_color_mode", "djmax"))
-    if plane_color_mode not in ("djmax", "subdivision"):
+    if plane_color_mode not in ("djmax", "subdivision", "subdivision_simple"):
         plane_color_mode = "djmax"
     clap_offset_ms = max(-300.0, min(300.0, float(body.get("clap_offset_ms", 0.0))))
     is_video_chart = bool(body.get("is_video_chart", False))

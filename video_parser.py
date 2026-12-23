@@ -2594,6 +2594,17 @@ def render_extracted_plane_chart_png(
         64: (68, 224, 146),
         192: (176, 162, 154),
     }
+    subdiv_simple_bgr = {
+        4: (66, 72, 224),
+        8: (228, 134, 62),
+        12: (224, 108, 160),
+        16: (60, 196, 232),
+        24: (224, 108, 160),
+        32: (176, 162, 154),
+        48: (224, 108, 160),
+        64: (176, 162, 154),
+        192: (176, 162, 154),
+    }
 
     def _note_bgr(n: Dict[str, Any]) -> Tuple[int, int, int]:
         role = n.get("role", "main")
@@ -2602,7 +2613,9 @@ def render_extracted_plane_chart_png(
         if role == "trigger":
             return (68, 73, 210)
         if color_mode == "subdivision":
-            return subdiv_bgr.get(int(n.get("subdivision", 16)), (190, 195, 205))
+            return subdiv_bgr.get(int(n.get("subdivision", 16)), (176, 162, 154))
+        if color_mode == "subdivision_simple":
+            return subdiv_simple_bgr.get(int(n.get("subdivision", 16)), (176, 162, 154))
         ln = str(n.get("lane", "1"))
         if mode == "4B":
             return (199, 146, 37) if ln in ("2", "3") else (75, 178, 219)
