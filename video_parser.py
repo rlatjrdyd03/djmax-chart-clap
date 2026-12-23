@@ -2301,7 +2301,34 @@ def extract_chart_from_video(
             mpm = (60000.0 / seg["bpm"]) * 4.0
             return seg["start_ms"] + (m_abs_val - seg["start_m"]) * mpm
 
+        # Re-lock subtle post-SOFLAN phase offsets (+-3.5..18ms) after brief 1-beat flash dips/ramps
+        # using strict quarter-beat (1/4) circular mode tracking (never aliases 1/8, 1/12, 1/16, or 1-zures!)
+        note_ts_arr = np.array([float(n["time_ms"]) for n in parsed_notes], dtype=np.float64)
         local_drift = np.zeros(len(parsed_notes), dtype=np.float64)
+        if len(note_ts_arr) >= 16:
+            e4_arr = np.zeros(len(note_ts_arr), dtype=np.float64)
+            cap_arr = np.zeros(len(note_ts_arr), dtype=np.float64)
+            for idx_d, t_v in enumerate(note_ts_arr):
+                ma_d, mpm_d = time_to_m_abs(float(t_v))
+                b4_d = mpm_d * 0.25
+                e4_arr[idx_d] = (((ma_d * 4.0 + 0.5) % 1.0) - 0.5) * b4_d
+                cap_arr[idx_d] = min(18.0, b4_d * 0.14)
+            for idx_d in range(len(note_ts_arr)):
+                t_c = note_ts_arr[idx_d]
+                lo = int(np.searchsorted(note_ts_arr, t_c - 2500.0, side="left"))
+                hi = int(np.searchsorted(note_ts_arr, t_c + 2500.0, side="right"))
+                win_e4 = e4_arr[lo:hi]
+                cand = win_e4[np.abs(win_e4) <= cap_arr[idx_d]]
+                if len(cand) >= 5:
+                    best_c = 0
+                    best_d = 0.0
+                    for v0 in cand:
+                        inl = cand[np.abs(cand - v0) <= 4.5]
+                        if len(inl) > best_c:
+                            best_c = len(inl)
+                            best_d = float(np.median(inl))
+                    if best_c >= 5 and abs(best_d) >= 3.5:
+                        local_drift[idx_d] = best_d
         vid_max_div = min(32, max_subdivision) if fps < 55.0 else max_subdivision
         allowed_divs = [d for d in [4, 8, 12, 16, 24, 32, 48, 64] if d <= vid_max_div]
         q_measure_px = 180.0
