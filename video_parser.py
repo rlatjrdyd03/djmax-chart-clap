@@ -1430,10 +1430,12 @@ def _apply_surgical_barline_hybrid(
     soflan_segs: List[Dict[str, Any]],
     detected_bpm_changes: List[Dict[str, Any]],
     user_base_bpm: Optional[float] = None,
+    S_pw: Optional[np.ndarray] = None,
+    S_pw_idx: Optional[np.ndarray] = None,
 ) -> Tuple[bool, int, float, float, List[Dict[str, Any]], List[Dict[str, Any]], np.ndarray, set, List[str]]:
     """
     Surgical In-Game Barline Hybrid Tracker fused on top of the note-velocity SOFLAN clock:
-      - OP1_RAMP: replaces drifted continuous curved ramps with barline-anchored monotone Hermite 0.5m steps
+      - OP1_RAMP: replaces drifted continuous curved ramps with barline-anchored S_pw / Hermite 0.5m steps
       - OP2_EMPTY_GAP: replaces guessed empty-gap bridges with one clean barline-locked jump
       - OP3_SEGLOCK: applies barline-verified segment phase lock when interior barlines & notes agree
     Falls back cleanly with zero mutations whenever barline quality fails the confidence gate.
@@ -1597,6 +1599,28 @@ def _apply_surgical_barline_hybrid(
                             + h11 * h * slopes[idx_h + 1]
                         )
 
+                    t_spw_ms = (
+                        S_pw_idx.astype(np.float64) * (1000.0 / fps)
+                        if (S_pw is not None and S_pw_idx is not None and len(S_pw) >= 2 and len(S_pw) == len(S_pw_idx))
+                        else None
+                    )
+
+                    def _ramp_t(m_q: float) -> float:
+                        idx_h = int(np.searchsorted(km, m_q, side="right")) - 1
+                        idx_h = max(0, min(len(km) - 2, idx_h))
+                        h = km[idx_h + 1] - km[idx_h]
+                        u = (m_q - km[idx_h]) / max(1e-9, h)
+                        if u <= 1e-9:
+                            return float(kt[idx_h])
+                        if u >= 1.0 - 1e-9:
+                            return float(kt[idx_h + 1])
+                        if t_spw_ms is not None and t_spw_ms[0] <= kt[idx_h] and kt[idx_h + 1] <= t_spw_ms[-1]:
+                            s0 = float(np.interp(kt[idx_h], t_spw_ms, S_pw))
+                            s1 = float(np.interp(kt[idx_h + 1], t_spw_ms, S_pw))
+                            if s1 - s0 > 1.0:
+                                return float(np.interp(s0 + u * (s1 - s0), S_pw, t_spw_ms))
+                        return _hermite_t(m_q)
+
                     new_ramp: List[Dict[str, Any]] = []
                     cur_t = t_L_clk
                     n_half = max(1, int(round((m_end_r - m_start_r) * 2.0)))
@@ -1604,9 +1628,9 @@ def _apply_surgical_barline_hybrid(
                         m_a = m_start_r + hk * 0.5
                         m_b = m_end_r if (hk + 1 == n_half) else (m_start_r + (hk + 1) * 0.5)
                         dm_h = max(0.125, m_b - m_a)
-                        t_b_tgt = t_R_tgt if (hk + 1 == n_half) else _hermite_t(m_b)
+                        t_b_tgt = t_R_tgt if (hk + 1 == n_half) else _ramp_t(m_b)
                         dt_h = max(60.0, t_b_tgt - cur_t)
-                        b_h = round((dm_h * 240000.0) / dt_h, 2 if (hk + 1 == n_half) else 1)
+                        b_h = round((dm_h * 240000.0) / dt_h, 2)
                         b_h = max(20.0, min(400.0, b_h))
                         new_ramp.append({"start_ms": cur_t, "start_m": m_a, "bpm": b_h})
                         cur_t += (dm_h * 240000.0) / b_h
@@ -1686,17 +1710,21 @@ def _apply_surgical_barline_hybrid(
             dm = ((m_k_r5 - m_bar_abs[k] + 0.5) % 1.0) - 0.5
             errs_s.append(dm * mpm_s)
         med_e = float(np.median(errs_s))
-        if 10.0 <= abs(med_e) <= 45.0:
+        if 4.5 <= abs(med_e) <= 45.0:
             s16 = mpm_s / 16.0
+            s24 = mpm_s / 24.0
             lo_t = -1e12 if si == 0 else (t_s0 - 1e-3)
             seg_note_idx = [ni for ni, n in enumerate(notes) if lo_t <= float(n["time_ms"]) < (t_s1 - 1e-3)]
             if len(seg_note_idx) >= 4:
                 ts_n = np.array([float(notes[ni]["time_ms"]) for ni in seg_note_idx], dtype=np.float64)
                 m_bef = float(sc["start_m"]) + (ts_n - t_s0) / mpm_s
                 m_aft = float(sc["start_m"]) + ((ts_n - med_e) - t_s0) / mpm_s
-                e_before = float(np.median(np.abs((((m_bef * 16.0 + 0.5) % 1.0) - 0.5) * s16)))
-                e_after = float(np.median(np.abs((((m_aft * 16.0 + 0.5) % 1.0) - 0.5) * s16)))
-                if e_after < e_before - 1.5:
+                e16_bef = float(np.median(np.abs((((m_bef * 16.0 + 0.5) % 1.0) - 0.5) * s16)))
+                e16_aft = float(np.median(np.abs((((m_aft * 16.0 + 0.5) % 1.0) - 0.5) * s16)))
+                e24_bef = float(np.median(np.abs((((m_bef * 24.0 + 0.5) % 1.0) - 0.5) * s24)))
+                e24_aft = float(np.median(np.abs((((m_aft * 24.0 + 0.5) % 1.0) - 0.5) * s24)))
+                e_before, e_after = (e24_bef, e24_aft) if (e24_aft < e16_aft) else (e16_bef, e16_aft)
+                if e_after < e_before - 1.5 and e_after < min(e16_bef, e24_bef) - 1.0 and e_after <= 4.0:
                     for ni in seg_note_idx:
                         barline_local_drift[ni] = med_e
                     barline_locked_segs.add(si)
@@ -3323,6 +3351,8 @@ def extract_chart_from_video(
             soflan_segs,
             detected_bpm_changes,
             user_base_bpm=base_bpm,
+            S_pw=S_pw,
+            S_pw_idx=S_pw_idx,
         )
 
         def time_to_m_abs(t_ms: float) -> Tuple[float, float]:
