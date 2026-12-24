@@ -1005,6 +1005,7 @@ def _extract_barlines_fast(
     v_nom: float,
     S_pw: Optional[np.ndarray] = None,
     S_pw_idx: Optional[np.ndarray] = None,
+    phi_pw: Optional[np.ndarray] = None,
     hp_rad: int = 3,
 ) -> Tuple[List[Dict[str, Any]], float, float]:
     """
@@ -1188,7 +1189,8 @@ def _extract_barlines_fast(
             ts_t = np.clip(np.round(ts[-n_tail:]).astype(np.int64), 0, len(S_pw) - 2)
             v_spw_med = float(np.median(S_pw[ts_t + 1] - S_pw[ts_t]))
             if v_spw_med > 0.5 and abs(v_tail - v_spw_med) / max(1.0, v_tail) <= 0.06:
-                s_tgt = S_pw[ts_t] + (y_judge_ds - ys[-n_tail:])
+                phi_b_bar = phi_pw[ts_t] if phi_pw is not None else 0.0
+                s_tgt = S_pw[ts_t] + phi_b_bar + (y_judge_ds - ys[-n_tail:])
                 if float(np.max(s_tgt)) <= float(S_pw[-1]):
                     t_cross_fr = float(np.median(np.interp(s_tgt, S_pw, S_pw_idx)))
                     f_cr = max(0, min(len(S_pw) - 2, int(round(t_cross_fr))))
@@ -1228,6 +1230,7 @@ def _gate_barlines(
     noise_mad: float,
     fps: float,
     notes: List[Dict[str, Any]],
+    soflan_segs: Optional[List[Dict[str, Any]]] = None,
 ) -> Tuple[bool, Dict[str, Any]]:
     """
     Fail-safe confidence gate for tracked in-game horizontal barlines.
@@ -1292,8 +1295,20 @@ def _gate_barlines(
         return False, {"reason": "no_dom_span"}
 
     dom_bar_bpm = 240000.0 * (e_dom - s_dom) / max(1.0, float(ts[e_dom] - ts[s_dom]))
+    seg_dom_bpm: Optional[float] = None
+    if soflan_segs:
+        t_dom_mid = 0.5 * (float(ts[s_dom]) + float(ts[e_dom]))
+        s_match = soflan_segs[0]
+        for sc_g in soflan_segs:
+            if t_dom_mid >= float(sc_g["start_ms"]) - 1e-3:
+                s_match = sc_g
+            else:
+                break
+        seg_dom_bpm = float(s_match["bpm"])
     dom_notes = [n for n in notes if ts[s_dom] <= float(n["time_ms"]) <= ts[e_dom]]
-    if len(dom_notes) >= 20:
+    if seg_dom_bpm is not None and abs((seg_dom_bpm / max(1.0, dom_bar_bpm)) - 1.0) <= 0.08:
+        note_dom_bpm = seg_dom_bpm
+    elif len(dom_notes) >= 20:
         note_dom_bpm, _ = _estimate_bpm_and_offset(dom_notes, user_bpm=None)
     else:
         note_dom_bpm = dom_bar_bpm
@@ -1309,11 +1324,15 @@ def _gate_barlines(
     tot_b_est = float(np.sum(np.maximum(1.0, np.round(ratio)))) + 1.0
     cov = len(clean) / max(1.0, tot_b_est)
 
+    # High-speed (e.g. 240 BPM @ 5.8x) barlines cross the scan band in ~12 frames, slightly
+    # raising per-track v_all IQR to ~0.028 even with 0% FP & SNR > 400. Allow up to 0.035
+    # strictly when periodicity, zero-FP, and SNR are all overwhelming.
+    iqr_lim = 0.035 if (near_int_frac >= 0.92 and fp_frac <= 0.01 and snr >= 50.0) else 0.025
     gate_ok = (
         len(clean) >= 10
         and ref_hp >= 14.0
         and snr >= 15.0
-        and ds_iqr <= 0.025
+        and ds_iqr <= iqr_lim
         and near_int_frac >= 0.88
         and fp_frac <= 0.05
         and cov >= 0.40
@@ -1441,7 +1460,7 @@ def _apply_surgical_barline_hybrid(
     Falls back cleanly with zero mutations whenever barline quality fails the confidence gate.
     """
     zero_drift = np.zeros(len(notes), dtype=np.float64)
-    ok, info = _gate_barlines(clean, ref_hp, noise_mad, fps, notes)
+    ok, info = _gate_barlines(clean, ref_hp, noise_mad, fps, notes, soflan_segs=soflan_segs)
     if not ok:
         return (
             False,
@@ -1547,7 +1566,8 @@ def _apply_surgical_barline_hybrid(
             seq_b = [B_L] + gap_bpms + [B_R]
             if all(((seq_b[j + 1] - seq_b[j]) * b_dir) >= -1.0 for j in range(len(seq_b) - 1)):
                 r5_ramp_errs = [abs(_m2t(segs, float(m_bar_abs[k])) - float(t_bar[k])) for k in range(i_L, i_R + 1)]
-                if max(r5_ramp_errs) > 15.0:
+                max_r5_err = max(r5_ramp_errs)
+                if 15.0 < max_r5_err <= 4000.0:
                     m_start_r = float(m_bar_abs[i_L])
                     m_end_r = float(m_bar_abs[i_R])
                     before = [dict(s) for s in segs if s["start_m"] < m_start_r - 0.51]
@@ -1565,6 +1585,12 @@ def _apply_surgical_barline_hybrid(
                     t_R_tgt = float(
                         np.median([t_bar[k] - (m_bar_abs[k] - m_end_r) * mpm_R for k in range(sp_R["s"], sp_R["e"] + 1)])
                     )
+                    if (
+                        abs(B_L - float(before[-1]["bpm"])) / max(1.0, float(before[-1]["bpm"])) > 0.15
+                        or abs(t_L_clk - float(t_bar[i_L])) > 2500.0
+                        or t_R_tgt <= t_L_clk + 200.0
+                    ):
+                        continue
 
                     k_lo = max(0, i_L - 1)
                     k_hi = min(M - 1, i_R + 1)
@@ -1624,6 +1650,9 @@ def _apply_surgical_barline_hybrid(
                     new_ramp: List[Dict[str, Any]] = []
                     cur_t = t_L_clk
                     n_half = max(1, int(round((m_end_r - m_start_r) * 2.0)))
+                    b_lo_ok = max(25.0, 0.65 * min(B_L, B_R))
+                    b_hi_ok = min(395.0, 1.35 * max(B_L, B_R))
+                    ramp_sane = True
                     for hk in range(n_half):
                         m_a = m_start_r + hk * 0.5
                         m_b = m_end_r if (hk + 1 == n_half) else (m_start_r + (hk + 1) * 0.5)
@@ -1631,9 +1660,13 @@ def _apply_surgical_barline_hybrid(
                         t_b_tgt = t_R_tgt if (hk + 1 == n_half) else _ramp_t(m_b)
                         dt_h = max(60.0, t_b_tgt - cur_t)
                         b_h = round((dm_h * 240000.0) / dt_h, 2)
-                        b_h = max(20.0, min(400.0, b_h))
+                        if not (b_lo_ok <= b_h <= b_hi_ok):
+                            ramp_sane = False
+                            break
                         new_ramp.append({"start_ms": cur_t, "start_m": m_a, "bpm": b_h})
                         cur_t += (dm_h * 240000.0) / b_h
+                    if not ramp_sane:
+                        continue
                     new_ramp.append({"start_ms": cur_t, "start_m": m_end_r, "bpm": B_R})
                     if after:
                         t_r_end = cur_t + (after[0]["start_m"] - m_end_r) * mpm_R
@@ -1642,7 +1675,7 @@ def _apply_surgical_barline_hybrid(
                             s_a["start_ms"] += shift_a
                     segs = before + new_ramp + after
                     segs_modified = True
-                    ops_log.append(f"OP1_RAMP(M{m_start_r:.1f}..{m_end_r:.1f},maxErr={max(r5_ramp_errs):.0f}ms)")
+                    ops_log.append(f"OP1_RAMP(M{m_start_r:.1f}..{m_end_r:.1f},maxErr={max_r5_err:.0f}ms)")
 
     # OP 2: Barline-Locked Empty-Gap Direct Jump Cleanup
     for pi in range(len(plat_idxs) - 1):
@@ -2399,6 +2432,7 @@ def extract_chart_from_video(
     pre_plateaus: List[Tuple[float, float, float]] = []
     S_pw: Optional[np.ndarray] = None
     S_pw_idx: Optional[np.ndarray] = None
+    phi_pw: Optional[np.ndarray] = None
     if not use_scroll_tape:
         active_frs = np.where(has_main_notes)[0]
         if len(active_frs) >= 10:
@@ -2411,13 +2445,17 @@ def extract_chart_from_video(
             if len(pre_plateaus) >= 2:
                 pad_f = int(round(fps * 3.0))
                 v_pw = np.full(T + pad_f, pre_plateaus[-1][2], dtype=np.float64)
+                plat_ranges: List[Tuple[int, int, float]] = []
                 for p_idx, (ps_ms, pe_ms, pv) in enumerate(pre_plateaus):
                     f_a = 0 if p_idx == 0 else max(0, min(T + pad_f, int(round(ps_ms * fps / 1000.0))))
                     f_b = (T + pad_f) if (p_idx + 1 == len(pre_plateaus)) else max(f_a, min(T + pad_f, int(round(pe_ms * fps / 1000.0))))
-                    v_pw[f_a:f_b] = max(0.5, float(pv))
+                    v_p_val = max(0.5, float(pv))
+                    v_pw[f_a:f_b] = v_p_val
+                    plat_ranges.append((f_a, min(T, f_b), v_p_val))
                 # Inside continuous acceleration/deceleration ramps (where real `dy_exact` smoothly
                 # deviates from coarse `v_pw` over a sustained >=0.2s span), track 9-frame median `dy_exact`
                 # so mid-ramp notes project to `y_judge_ds` to ~1ms without touching crisp 1-frame step SOFLANs.
+                is_ramp_pw = np.zeros(T, dtype=bool)
                 ok_dy = (~np.isnan(dy_exact)) & (dy_exact > 0.5) & (dy_exact < 80.0)
                 if int(ok_dy.sum()) >= 20:
                     idx_all = np.arange(T, dtype=np.float64)
@@ -2443,9 +2481,93 @@ def extract_chart_from_video(
                                 r_a = max(0, d_i - 6)
                                 r_b = min(T, d_j + 6)
                                 v_pw[r_a:r_b] = np.maximum(0.5, v_dy_med[r_a:r_b])
+                                is_ramp_pw[r_a:r_b] = True
                         d_i = d_j
+
+                # Per-plateau sub-pixel scroll-tape phase `phi_pw`: removes 144Hz-vs-60fps (±6.94ms)
+                # & OBS capture-clock phase jitter inside every constant-speed plateau of SOFLAN videos,
+                # WITHOUT mutating `v_pw` or `S_pw` (preserving exact plateau timing on VFR/dup-frame videos).
                 S_pw = np.concatenate(([0.0], np.cumsum(v_pw)))
                 S_pw_idx = np.arange(len(S_pw), dtype=np.float64)
+                phi_pw = np.zeros(len(S_pw), dtype=np.float64)
+                min_slope_len = max(30, int(round(fps * 1.0)))
+                for f_a, f_b, v_p_val in plat_ranges:
+                    p_lo = max(trim_t0, f_a + 4)
+                    p_hi = min(trim_t1 + 1, f_b - 4)
+                    if p_hi - p_lo < 12:
+                        continue
+                    # Reject unpaired duplicate-frame 0.0 entries whose following double-step frame is missing
+                    # (otherwise cumsum accumulates a spurious -16.7ms step on dup-heavy VFR/screen captures!).
+                    vdy_p = valid_dy[p_lo:p_hi].copy() & (~is_ramp_pw[p_lo:p_hi])
+                    for k_z in range(len(vdy_p)):
+                        t_z = p_lo + k_z
+                        if vdy_p[k_z] and dy_exact[t_z] < 0.2:
+                            nxt_ok = (
+                                (t_z + 1 < p_hi)
+                                and valid_dy[t_z + 1]
+                                and (not is_ramp_pw[t_z + 1])
+                                and (dy_exact[t_z + 1] >= 1.35 * v_p_val)
+                            )
+                            if not nxt_ok:
+                                vdy_p[k_z] = False
+                    # Skip phi_pw on VFR/frame-duplicated captures (where frames duplicate WHILE notes are falling);
+                    # clean CFR 60fps OBS recordings only have `is_dup` during empty rests (active_dup_frac ~0%).
+                    has_n_p = has_main_notes[p_lo:p_hi]
+                    if np.any(has_n_p) and float(np.mean(is_dup[p_lo:p_hi][has_n_p])) > 0.015:
+                        continue
+                    slopes_p: List[Tuple[float, int]] = []
+                    runs_p: List[Tuple[int, int]] = []
+                    tc_p = 0
+                    n_p = len(vdy_p)
+                    while tc_p < n_p:
+                        if not vdy_p[tc_p]:
+                            tc_p += 1
+                            continue
+                        ts_p = tc_p
+                        while tc_p < n_p and vdy_p[tc_p]:
+                            tc_p += 1
+                        rlen = tc_p - ts_p
+                        abs_s, abs_e = p_lo + ts_p, p_lo + tc_p
+                        if rlen >= 4:
+                            runs_p.append((abs_s, abs_e))
+                        if rlen >= min_slope_len:
+                            s_r = np.cumsum(dy_exact[abs_s:abs_e])
+                            sl_r, _ = np.polyfit(np.arange(rlen, dtype=np.float64), s_r, 1)
+                            if abs(sl_r - v_p_val) / max(1.0, v_p_val) <= 0.025:
+                                slopes_p.append((float(sl_r), rlen))
+                    v_ref_p = (
+                        float(np.average([s for s, _ in slopes_p], weights=[w for _, w in slopes_p]))
+                        if slopes_p
+                        else v_p_val
+                    )
+                    for abs_s, abs_e in runs_p:
+                        dy_run = dy_exact[abs_s:abs_e]
+                        nd_m = ~is_dup[abs_s:abs_e]
+                        # True single-frame transitions (excluding both dup 0.0 and post-dup 2*v frames):
+                        # separates real 144Hz-vs-60fps capture beats from VFR duplicate-frame pairs!
+                        if abs_s > 0:
+                            prev_nd = ~is_dup[abs_s - 1 : abs_e - 1]
+                        else:
+                            prev_nd = np.ones(abs_e - abs_s, dtype=bool)
+                            if abs_e > 1:
+                                prev_nd[1:] = ~is_dup[0 : abs_e - 1]
+                        sf_dy = dy_run[nd_m & prev_nd]
+                        # Only activate per-run scroll-tape phase correction when single-frame transitions
+                        # exhibit real discrete capture jitter (>= 0.15 frame); clean runs stay at phi_pw=0!
+                        if len(sf_dy) < 6 or float(np.percentile(np.abs(sf_dy - v_ref_p), 95)) < 0.15 * max(1.0, v_ref_p):
+                            continue
+                        pr_p = np.cumsum(dy_run - v_ref_p)
+                        # Linearly detrend long runs on non-dup frames so tiny 0.02px/fr slope error
+                        # can never integrate into a +-10ms ramp over 1000 frames!
+                        if int(nd_m.sum()) >= 20:
+                            xs_r = np.arange(len(pr_p), dtype=np.float64)
+                            sl_pr, ic_pr = np.polyfit(xs_r[nd_m], pr_p[nd_m], 1)
+                            pr_det = pr_p - (sl_pr * xs_r + ic_pr)
+                            pr_c = pr_det - float(np.median(pr_det[nd_m]))
+                        else:
+                            pr_c = pr_p - float(np.median(pr_p[nd_m]))
+                        if float(np.max(np.abs(pr_c[nd_m]))) / max(1.0, v_ref_p) <= 1.25:
+                            phi_pw[abs_s:abs_e] = pr_c
 
     # 5. Velocity-linked multi-frame note tracker
     shared_tap_h: List[float] = []
@@ -2598,7 +2720,8 @@ def extract_chart_from_video(
                 t_hit_fr = float(np.median(t_hits))
                 v_use = v_tape
             elif S_pw is not None and S_pw_idx is not None:
-                # Exact piecewise SOFLAN physics: integrate S_pw(t_obs) + (y_judge - y_obs) across any BPM jumps!
+                # Exact piecewise SOFLAN physics: integrate S_pw(t_obs) + (y_judge - y_obs) across any BPM jumps;
+                # also compute candidate scroll-tape jitter-corrected timestamp `_t_phi` for fail-closed plateau gating.
                 tb_idx = np.array([int(p[0]) for p in obs_b], dtype=np.int64)
                 yb = np.array([p[1] for p in obs_b], dtype=np.float64)
                 y_edge_bias = (0.23 * ref_tap_h) if (role == "side" and ref_tap_h is not None) else 0.0
@@ -2606,6 +2729,11 @@ def extract_chart_from_video(
                 t_hits = np.interp(s_target, S_pw, S_pw_idx)
                 t_hit_fr = float(np.median(t_hits))
                 v_use = float(S_pw[min(len(S_pw) - 1, int(tb_idx[-1]) + 1)] - S_pw[int(tb_idx[-1])])
+                if phi_pw is not None:
+                    s_target_phi = S_pw[tb_idx] + phi_pw[tb_idx] + (y_judge_ds - (yb + y_edge_bias))
+                    t_hit_phi_fr = float(np.median(np.interp(s_target_phi, S_pw, S_pw_idx)))
+                else:
+                    t_hit_phi_fr = t_hit_fr
             else:
                 # 1-parameter median projection using local consensus velocity
                 t_mid = float(obs_b[-1][0])
@@ -2627,6 +2755,7 @@ def extract_chart_from_video(
                     v_use = v_loc
 
             t_hit_ms = round(t_hit_fr * (1000.0 / fps), 2)
+            t_hit_phi_ms = round(t_hit_phi_fr * (1000.0 / fps), 2) if (not use_scroll_tape and S_pw is not None and S_pw_idx is not None) else t_hit_ms
             if t_hit_ms < 0:
                 continue
 
@@ -2672,6 +2801,7 @@ def extract_chart_from_video(
                 "kind": "long" if (is_long and end_ms > t_hit_ms + 40.0) else "tap",
                 "time_ms": t_hit_ms,
                 "end_time_ms": end_ms if (is_long and end_ms > t_hit_ms + 40.0) else t_hit_ms,
+                "_t_phi": t_hit_phi_ms,
                 "measure": 0,
                 "pos": 0.0,
                 "raw_pos": 0.0,
@@ -2716,6 +2846,61 @@ def extract_chart_from_video(
     trim_start_ms = (trim_t0 / fps) * 1000.0
     trim_end_ms = (trim_t1 / fps) * 1000.0 + 180.0
     parsed_notes = [n for n in parsed_notes if (trim_start_ms - 80.0) <= n["time_ms"] <= trim_end_ms]
+
+    # 5a. Fail-closed per-plateau validation gate for `phi_pw`:
+    # Only adopt per-plateau scroll-tape jitter correction on a plateau when it PROVABLY reduces
+    # main-note beat-grid scatter (p90 drops >= 0.8ms and median does not worsen), preventing any
+    # cumsum glitch from ever regressing clean SOFLAN recordings!
+    if phi_pw is not None and pre_plateaus and parsed_notes:
+        for f_a, f_b, _vp in plat_ranges:
+            t_lo_p = (f_a + 4) * (1000.0 / fps)
+            t_hi_p = (f_b - 4) * (1000.0 / fps)
+            if t_hi_p - t_lo_p < 2000.0:
+                phi_pw[f_a:f_b] = 0.0
+                continue
+            p_main = [n for n in parsed_notes if n["role"] == "main" and t_lo_p <= n["time_ms"] <= t_hi_p]
+            adopt_phi = False
+            if len(p_main) >= 20:
+                b_p, o_raw = _estimate_bpm_and_offset(p_main, user_bpm=None)
+                p_phi_view = [{"time_ms": n["_t_phi"], "kind": n["kind"], "role": n["role"]} for n in p_main]
+                _, o_phi = _estimate_bpm_and_offset(p_phi_view, user_bpm=b_p)
+                s16_p = (60000.0 / max(1.0, b_p)) / 4.0
+                s12_p = (60000.0 / max(1.0, b_p)) / 3.0
+                ts_r = np.array([float(n["time_ms"]) for n in p_main], dtype=np.float64)
+                ts_p = np.array([float(n["_t_phi"]) for n in p_main], dtype=np.float64)
+                er = np.minimum(
+                    np.abs(((ts_r - o_raw + s16_p * 0.5) % s16_p) - s16_p * 0.5),
+                    np.abs(((ts_r - o_raw + s12_p * 0.5) % s12_p) - s12_p * 0.5),
+                )
+                ep = np.minimum(
+                    np.abs(((ts_p - o_phi + s16_p * 0.5) % s16_p) - s16_p * 0.5),
+                    np.abs(((ts_p - o_phi + s12_p * 0.5) % s12_p) - s12_p * 0.5),
+                )
+                med_r, p90_r = float(np.median(er)), float(np.percentile(er, 90))
+                med_p, p90_p = float(np.median(ep)), float(np.percentile(ep, 90))
+                tail_r = int((er > 6.5).sum())
+                tail_p = int((ep > 6.5).sum())
+                max_shift_98 = float(np.percentile(np.abs(ts_p - ts_r), 98))
+                if (
+                    p90_p <= 5.5
+                    and med_p <= 1.8
+                    and max_shift_98 <= 9.5
+                    and (p90_p <= p90_r - 0.8)
+                    and (med_p <= med_r + 0.1)
+                    and (tail_p <= tail_r)
+                ):
+                    adopt_phi = True
+            if adopt_phi:
+                for n in parsed_notes:
+                    if t_lo_p <= n["time_ms"] <= t_hi_p:
+                        dt_sh = float(n["_t_phi"]) - float(n["time_ms"])
+                        n["time_ms"] = float(n["_t_phi"])
+                        n["end_time_ms"] = round(max(n["time_ms"], float(n["end_time_ms"]) + dt_sh), 2)
+            else:
+                phi_pw[f_a:f_b] = 0.0
+        parsed_notes.sort(key=lambda x: (x["time_ms"], x["lane"]))
+    for n in parsed_notes:
+        n.pop("_t_phi", None)
 
     # 5b. Auto-calibrate Side / Trigger head-edge bias relative to simultaneous Main notes
     # (Side track bodies lack the main note's protruding lower cap, shifting their bottom edge by ~+6ms)
@@ -2863,8 +3048,8 @@ def extract_chart_from_video(
                 plateaus = []
 
     if len(plateaus) >= 2:
-        # Guard against spurious sparse opening plateaus (e.g. residual lobby/fade frames before real gameplay
-        # producing an absurdly slow or fast v_open that would corrupt base_bpm and cascade to every change).
+        # Guard against spurious sparse opening plateaus (e.g. residual loading-fade phantom notes or
+        # empty countdown frames before real gameplay that would corrupt base_bpm/offset and cascade).
         while len(plateaus) >= 2:
             richest_chk = max(
                 plateaus,
@@ -2873,6 +3058,16 @@ def extract_chart_from_video(
             if plateaus[0] is richest_chk:
                 break
             open_n_chk = [n for n in parsed_notes if plateaus[0][0] <= n["time_ms"] <= plateaus[0][1]]
+            next_n_after = next((float(n["time_ms"]) for n in parsed_notes if n["time_ms"] > plateaus[0][1]), None)
+            is_empty_lead = len(open_n_chk) == 0
+            is_phantom_lead = (
+                1 <= len(open_n_chk) <= 2
+                and next_n_after is not None
+                and (next_n_after - float(open_n_chk[-1]["time_ms"])) >= 2500.0
+            )
+            if is_empty_lead or is_phantom_lead:
+                plateaus.pop(0)
+                continue
             ratio_chk = plateaus[0][2] / max(1.0, richest_chk[2])
             if len(open_n_chk) < 10 and (ratio_chk < 0.42 or ratio_chk > 2.30):
                 plateaus[1] = (plateaus[0][0], plateaus[1][1], plateaus[1][2])
@@ -2909,6 +3104,23 @@ def extract_chart_from_video(
             _, eff_offset = _estimate_bpm_and_offset(open_notes or parsed_notes, user_bpm=eff_bpm)
         elif len(open_notes) >= 35 and (open_notes[-1]["time_ms"] - open_notes[0]["time_ms"]) >= 8000.0:
             eff_bpm, eff_offset = _estimate_bpm_and_offset(open_notes, user_bpm=None)
+            # Slow-opening octave check: a slow <100 BPM opening (e.g. STOP 90 -> 162 BPM) can be
+            # octave-doubled (180 -> 325 BPM) by the [100..215] BPM range bonus on `open_notes`.
+            # Cross-check against the dominant plateau whenever implied dominant BPM exceeds 250!
+            richest_o = max(
+                plateaus,
+                key=lambda p: sum(1 for n in parsed_notes if p[0] <= n["time_ms"] <= p[1]),
+            )
+            if richest_o is not plateaus[0] and (richest_o[2] / max(1.0, v_open)) >= 1.35:
+                implied_dom = eff_bpm * (richest_o[2] / max(1.0, v_open))
+                if implied_dom > 250.0:
+                    dom_ns = [n for n in parsed_notes if richest_o[0] <= n["time_ms"] <= richest_o[1]]
+                    if len(dom_ns) >= 80:
+                        dom_bpm_chk, _ = _estimate_bpm_and_offset(dom_ns, user_bpm=None)
+                        if 0.47 <= (dom_bpm_chk / max(1.0, implied_dom)) <= 0.53:
+                            raw_half = dom_bpm_chk * (v_open / max(1.0, richest_o[2]))
+                            eff_bpm = float(round(raw_half)) if abs(raw_half - round(raw_half)) <= 0.45 else (round(raw_half * 2.0) / 2.0)
+                            _, eff_offset = _estimate_bpm_and_offset(open_notes, user_bpm=eff_bpm)
         else:
             richest_p = max(
                 plateaus,
@@ -3330,6 +3542,7 @@ def extract_chart_from_video(
                 v_nom,
                 S_pw=S_pw,
                 S_pw_idx=S_pw_idx,
+                phi_pw=phi_pw,
             )
             (
                 barline_hybrid_active,
@@ -3434,11 +3647,13 @@ def extract_chart_from_video(
                             return best_d_l
                     return None
 
-                # Try 1/16-measure coherent lock first; allow wider cap (up to 0.45*s16) only on large ultra-tight segments
+                # Try 1/16-measure coherent lock first; allow wider cap (up to 0.45*s16) on large ultra-tight segments
                 cap_16_hi = min(28.0, 0.45 * s16_s) if len(idxs) >= 12 else min(28.0, 0.35 * s16_s)
                 d_lock = _try_seg_phase_lock(16.0, s16_s, 0.65, 4.5, min(28.0, 0.35 * s16_s))
                 if d_lock is None and cap_16_hi > min(28.0, 0.35 * s16_s) + 0.5:
                     d_lock = _try_seg_phase_lock(16.0, s16_s, 0.75, 4.0, cap_16_hi)
+                if d_lock is None and len(idxs) >= 20 and min(45.0, 0.45 * s16_s) > cap_16_hi + 0.5:
+                    d_lock = _try_seg_phase_lock(16.0, s16_s, 0.80, 3.5, min(45.0, 0.45 * s16_s))
                 # On slow / 0.5x plateaus (s16 >= 100ms, i.e. BPM <= 150), standard 16th-note streams become 1/32
                 # notes (~67ms spacing), so also test coherent 1/32-measure phase lock!
                 if d_lock is None and s16_s >= 100.0:
