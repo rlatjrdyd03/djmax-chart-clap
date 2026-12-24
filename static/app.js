@@ -433,8 +433,9 @@
 
   function updateStatsPanel() {
     el.lblTotalNotes.textContent = `${state.notes.length.toLocaleString()} notes`;
-    el.btnToggleSoflan.textContent = state.bpmChanges.length > 0
-      ? `변속 ${state.bpmChanges.length}구간`
+    const visSoflanCount = state.bpmChanges.filter((b) => !b.is_bridge).length;
+    el.btnToggleSoflan.textContent = visSoflanCount > 0
+      ? `변속 ${visSoflanCount}구간`
       : "변속 추가";
 
     const counts = { 4: 0, 8: 0, 12: 0, 16: 0, 24: 0, 32: 0, 48: 0, 64: 0, 192: 0 };
@@ -920,6 +921,7 @@
     if (state.showSoflan && state.bpmChanges && state.bpmChanges.length > 0) {
       ctx.font = "600 10px Consolas, monospace";
       for (const bc of state.bpmChanges) {
+        if (bc.is_bridge) continue;
         const bMs = isXmod ? 0 : measurePosToMs(bc.measure, segs);
         const by = posToY(bc.measure, bMs);
         if (by < -12 || by > H + 12) continue;
@@ -1308,6 +1310,7 @@
 
     if (state.bpmChanges && state.bpmChanges.length > 0) {
       for (const bc of state.bpmChanges) {
+        if (bc.is_bridge) continue;
         const bx = (measurePosToMs(bc.measure, segs) / dur) * W;
         if (bx < 0 || bx > W) continue;
         ctx.strokeStyle = "#2ec26b";
@@ -1572,7 +1575,7 @@
   }
 
   function renderSoflanList() {
-    el.bpmChangeList.innerHTML = state.bpmChanges.map((item, idx) => `
+    el.bpmChangeList.innerHTML = state.bpmChanges.map((item, idx) => item.is_bridge ? "" : `
       <div class="soflan-item">
         <span>M</span>
         <input type="number" class="mono-input w-50" data-soflan-m="${idx}" value="${Number((item.measure + 1).toFixed(3))}" min="1" step="0.25" />

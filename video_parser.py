@@ -1899,14 +1899,28 @@ def _apply_surgical_barline_hybrid(
         pre_bridge: List[Dict[str, Any]] = []
         t_plat_start = t_s_clk
         if abs(t_s_clk - t_s_tgt) > 2.0 and (m_s - before[-1]["start_m"]) >= 0.50:
-            m_br = m_s - 0.25
-            t_br = before[-1]["start_ms"] + (m_br - before[-1]["start_m"]) * (240000.0 / before[-1]["bpm"])
-            dt_br = t_s_tgt - t_br
-            if dt_br > 60.0:
-                b_br = round((0.25 * 240000.0) / dt_br, 2)
-                if 25.0 <= b_br <= 395.0:
-                    pre_bridge.append({"start_ms": t_br, "start_m": m_br, "bpm": b_br})
-                    t_plat_start = t_br + (0.25 * 240000.0) / b_br
+            b_ref_mid = 0.5 * (float(before[-1]["bpm"]) + float(b_bar))
+            best_pre: Optional[Tuple[float, float, float, float]] = None
+            for dm_pb in (0.25, 0.5, 1.0):
+                if (m_s - dm_pb) < before[-1]["start_m"] + 0.25 - 1e-6:
+                    continue
+                m_br = m_s - dm_pb
+                t_br = before[-1]["start_ms"] + (m_br - before[-1]["start_m"]) * (240000.0 / before[-1]["bpm"])
+                if dm_pb > 0.25:
+                    # Only widen beyond 0.25m if the extra span has no notes
+                    if any((t_br + 10.0) < float(n["time_ms"]) < (t_s_tgt - 10.0) for n in notes):
+                        continue
+                dt_br = t_s_tgt - t_br
+                if dt_br > 60.0:
+                    b_br = round((dm_pb * 240000.0) / dt_br, 2)
+                    if 25.0 <= b_br <= 395.0:
+                        score_pb = abs(b_br - b_ref_mid)
+                        if best_pre is None or score_pb < best_pre[0]:
+                            best_pre = (score_pb, m_br, t_br, b_br)
+            if best_pre is not None:
+                _, m_br, t_br, b_br = best_pre
+                pre_bridge.append({"start_ms": t_br, "start_m": m_br, "bpm": b_br, "is_bridge": True})
+                t_plat_start = t_br + ((m_s - m_br) * 240000.0) / b_br
         is_last_sp = (sp["e"] == M - 1) or (pi_idx == len(spans) - 1)
         if is_last_sp:
             segs = before + pre_bridge + [{"start_ms": t_plat_start, "start_m": m_s, "bpm": b_bar}]
@@ -1992,7 +2006,11 @@ def _apply_surgical_barline_hybrid(
         out_base_bpm = float(segs[0]["bpm"])
         out_offset = float(segs[0]["start_ms"])
         out_changes = [
-            {"measure": round(float(s["start_m"]), 4), "bpm": round(float(s["bpm"]), 2)}
+            {
+                "measure": round(float(s["start_m"]), 4),
+                "bpm": round(float(s["bpm"]), 2),
+                **({"is_bridge": True} if s.get("is_bridge") else {}),
+            }
             for s in segs[1:]
         ]
     else:
@@ -2161,9 +2179,10 @@ def _recover_corrupted_plateaus(
 
         bridge_segs: List[Dict[str, Any]] = []
         if abs(t_start_new - t_prev_at_m) > 1.5:
-            # Choose bridge width (0.25m..2.0m) so bridge BPM stays sane even across a 1-second Freeze!
-            bridged = False
-            for dm_br in (0.25, 0.5, 1.0, 2.0):
+            # Choose bridge width (0.25m..2.0m) closest to neighboring BPMs so bridge BPM stays smooth!
+            b_in_mid = 0.5 * (float(prev_s["bpm"]) + float(b_ind))
+            best_in: Optional[Tuple[int, float, float, float, float, float]] = None
+            for dm_br in (0.25, 0.5, 1.0, 1.5, 2.0):
                 if m_start_new - dm_br >= prev_s["start_m"] - 1e-6:
                     m_br = m_start_new - dm_br
                     t_br = prev_s["start_ms"] + (m_br - prev_s["start_m"]) * (240000.0 / prev_s["bpm"])
@@ -2171,20 +2190,24 @@ def _recover_corrupted_plateaus(
                     if dt_br > 40.0:
                         b_br = round((dm_br * 240000.0) / dt_br, 2)
                         if 15.0 <= b_br <= 420.0:
-                            if m_br <= prev_s["start_m"] + 1e-4:
-                                before[-1]["bpm"] = b_br
-                            else:
-                                bridge_segs = [{"start_ms": t_br, "start_m": m_br, "bpm": b_br}]
-                            t_start_new = t_br + (dm_br * 240000.0) / b_br
-                            bridged = True
-                            break
-            if not bridged:
+                            has_n_in = 1 if (dm_br > 0.25 and any((t_br + 10.0) < float(n["time_ms"]) < (t_start_new - 10.0) for n in parsed_notes)) else 0
+                            cand_in = (has_n_in, abs(b_br - b_in_mid), dm_br, m_br, t_br, b_br)
+                            if best_in is None or cand_in[:2] < best_in[:2]:
+                                best_in = cand_in
+            if best_in is None:
                 continue
+            _, _, dm_br, m_br, t_br, b_br = best_in
+            if m_br <= prev_s["start_m"] + 1e-4:
+                before[-1]["bpm"] = b_br
+                before[-1]["is_bridge"] = True
+            else:
+                bridge_segs = [{"start_ms": t_br, "start_m": m_br, "bpm": b_br, "is_bridge": True}]
+            t_start_new = t_br + (dm_br * 240000.0) / b_br
 
         after_orig_idxs = [si for si, s in enumerate(segs) if s["start_ms"] > pe_ms - 80.0]
         after = [dict(segs[si]) for si in after_orig_idxs]
         exit_bridge: List[Dict[str, Any]] = []
-        # Prefer preserving downstream barline-aligned `start_m` via a short exit bridge (zero shift
+        # Prefer preserving downstream barline-aligned `start_m` via a smooth exit bridge (zero shift
         # to downstream measure numbers & barline SLAM!), falling back to `dm_shift_a` only on large warps.
         if after:
             last_pt = float(parsed_notes[p_idx_list[-1]]["time_ms"])
@@ -2196,7 +2219,9 @@ def _recover_corrupted_plateaus(
                 if abs(t_pred_a0 - after[0]["start_ms"]) <= 1.5:
                     exit_bridged = True
                 else:
-                    for dm_eb in (0.25, 0.5, 1.0):
+                    b_out_mid = 0.5 * (float(b_ind) + float(after[0]["bpm"]))
+                    best_out: Optional[Tuple[float, float, float, float]] = None
+                    for dm_eb in (0.25, 0.5, 1.0, 1.5, 2.0):
                         m_eb = after[0]["start_m"] - dm_eb
                         if m_eb >= max(m_start_new + 0.25, m_last_pt + 0.05):
                             t_eb = t_start_new + (m_eb - m_start_new) * mpm_ind
@@ -2204,9 +2229,13 @@ def _recover_corrupted_plateaus(
                             if dt_eb > 40.0:
                                 b_eb = round((dm_eb * 240000.0) / dt_eb, 2)
                                 if 15.0 <= b_eb <= 420.0:
-                                    exit_bridge = [{"start_ms": t_eb, "start_m": round(m_eb, 4), "bpm": b_eb}]
-                                    exit_bridged = True
-                                    break
+                                    sc_out = abs(b_eb - b_out_mid)
+                                    if best_out is None or sc_out < best_out[0]:
+                                        best_out = (sc_out, m_eb, t_eb, b_eb)
+                    if best_out is not None:
+                        _, m_eb, t_eb, b_eb = best_out
+                        exit_bridge = [{"start_ms": t_eb, "start_m": round(m_eb, 4), "bpm": b_eb, "is_bridge": True}]
+                        exit_bridged = True
             if not exit_bridged:
                 m_after_q = max(m_start_new + 0.25, round(m_after_0 * 4.0) / 4.0)
                 dm_shift_a = m_after_q - after[0]["start_m"]
@@ -2240,7 +2269,11 @@ def _recover_corrupted_plateaus(
             continue
         dedup.append(s)
     out_changes = [
-        {"measure": round(float(s["start_m"]), 4), "bpm": round(float(s["bpm"]), 2)}
+        {
+            "measure": round(float(s["start_m"]), 4),
+            "bpm": round(float(s["bpm"]), 2),
+            **({"is_bridge": True} if s.get("is_bridge") else {}),
+        }
         for s in dedup[1:]
     ]
     return dedup, out_changes, drift, locked, True
