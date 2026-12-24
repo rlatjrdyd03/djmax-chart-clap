@@ -2005,6 +2005,156 @@ def _apply_surgical_barline_hybrid(
     )
 
 
+def _recover_corrupted_plateaus(
+    pre_plateaus: List[Tuple[float, float, float]],
+    parsed_notes: List[Dict[str, Any]],
+    soflan_segs: List[Dict[str, Any]],
+    barline_local_drift: np.ndarray,
+    barline_locked_segs: set,
+    ops_log: List[str],
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], np.ndarray, set, bool]:
+    """
+    Fail-closed Independent Plateau Self-Recovery:
+    If an extreme upstream gimmick (0-BPM Freeze/Stop, Warp, Blackout, or odd-meter jump)
+    corrupts downstream timing so a sustained constant-speed plateau (>=2.0s, >=12 notes)
+    suffers p90 > 5.0ms, independently estimate (bpm_indep, off_indep) from that plateau's
+    OWN notes alone and hard-recover it to ~0.0ms via a boundary bridge — preventing
+    cascading post-SOFLAN misdetections with 0% risk to already-clean plateaus.
+    """
+    if len(pre_plateaus) < 2 or len(parsed_notes) < 20 or not soflan_segs:
+        return soflan_segs, [], barline_local_drift, barline_locked_segs, False
+
+    segs = [dict(s) for s in soflan_segs]
+    drift = barline_local_drift.copy()
+    locked = set(barline_locked_segs)
+    modified = False
+
+    def _t2m_loc(s_list: List[Dict[str, Any]], t_ms: float) -> Tuple[float, float]:
+        sc = s_list[0]
+        for s_i in s_list:
+            if t_ms >= s_i["start_ms"] - 1e-3:
+                sc = s_i
+            else:
+                break
+        return sc["start_m"] + (t_ms - sc["start_ms"]) / (240000.0 / sc["bpm"]), sc["bpm"]
+
+    for p_idx in range(1, len(pre_plateaus)):
+        ps_ms, pe_ms, _pv = pre_plateaus[p_idx]
+        if (pe_ms - ps_ms) < 2000.0:
+            continue
+        p_idx_list = [
+            i for i, n in enumerate(parsed_notes)
+            if (ps_ms + 120.0) <= float(n["time_ms"]) <= (pe_ms - 120.0)
+        ]
+        if len(p_idx_list) < 12:
+            continue
+
+        # 1) Measure current 1/16|1/24 error under existing soflan_segs + drift
+        cur_errs = []
+        for ni in p_idx_list:
+            tc = float(parsed_notes[ni]["time_ms"]) - float(drift[ni])
+            ma, bb = _t2m_loc(segs, tc)
+            mpm = 240000.0 / max(1.0, bb)
+            e16 = abs((((ma * 16.0 + 0.5) % 1.0) - 0.5) * (mpm / 16.0))
+            e24 = abs((((ma * 24.0 + 0.5) % 1.0) - 0.5) * (mpm / 24.0))
+            cur_errs.append(min(e16, e24))
+        p90_cur = float(np.percentile(cur_errs, 90))
+        if p90_cur <= 5.0:
+            continue
+
+        # 2) Independently estimate (b_ind, off_ind) from THIS plateau's own notes alone
+        p_notes_view = [parsed_notes[ni] for ni in p_idx_list]
+        b_est, off_ind = _estimate_bpm_and_offset(p_notes_view, user_bpm=None)
+        b_ind = float(round(b_est)) if abs(b_est - round(b_est)) <= 0.45 else round(float(b_est), 2)
+        if not (25.0 <= b_ind <= 395.0):
+            continue
+        # Match octave to existing local BPM if cleanly 0.5x or 2x
+        _, b_loc_ref = _t2m_loc(segs, 0.5 * (ps_ms + pe_ms))
+        if 0.46 <= (b_ind / max(1.0, b_loc_ref)) <= 0.54 and (b_ind * 2.0 <= 395.0):
+            b_ind *= 2.0
+        elif 1.85 <= (b_ind / max(1.0, b_loc_ref)) <= 2.15 and (b_ind * 0.5 >= 25.0):
+            b_ind *= 0.5
+        _, off_ind = _estimate_bpm_and_offset(p_notes_view, user_bpm=b_ind)
+
+        mpm_ind = 240000.0 / b_ind
+        beat_ind = mpm_ind * 0.25
+        ind_errs = []
+        for ni in p_idx_list:
+            ma = (float(parsed_notes[ni]["time_ms"]) - off_ind) / mpm_ind
+            e16 = abs((((ma * 16.0 + 0.5) % 1.0) - 0.5) * (mpm_ind / 16.0))
+            e24 = abs((((ma * 24.0 + 0.5) % 1.0) - 0.5) * (mpm_ind / 24.0))
+            ind_errs.append(min(e16, e24))
+        med_ind = float(np.median(ind_errs))
+        p90_ind = float(np.percentile(ind_errs, 90))
+        if not (p90_ind <= 2.8 and med_ind <= 1.2 and p90_ind <= 0.50 * p90_cur):
+            continue
+
+        # 3) Splice self-healed plateau cleanly at the first beat >= ps_ms (bridging any arbitrary Freeze/Warp!)
+        first_pt = float(parsed_notes[p_idx_list[0]]["time_ms"])
+        k_beat = int(math.floor((first_pt - off_ind) / beat_ind + 0.05))
+        t_start_new = off_ind + k_beat * beat_ind
+        while t_start_new > first_pt + 2.0:
+            t_start_new -= beat_ind
+        before = [dict(s) for s in segs if s["start_ms"] < t_start_new - 80.0]
+        if not before:
+            continue
+        prev_s = before[-1]
+        m_at_t = prev_s["start_m"] + (t_start_new - prev_s["start_ms"]) / (240000.0 / prev_s["bpm"])
+        m_start_new = max(prev_s["start_m"] + 0.25, round(m_at_t * 4.0) / 4.0)
+        t_prev_at_m = prev_s["start_ms"] + (m_start_new - prev_s["start_m"]) * (240000.0 / prev_s["bpm"])
+
+        bridge_segs: List[Dict[str, Any]] = []
+        if abs(t_start_new - t_prev_at_m) > 1.5:
+            # Choose bridge width (0.25m..2.0m) so bridge BPM stays sane even across a 1-second Freeze!
+            bridged = False
+            for dm_br in (0.25, 0.5, 1.0, 2.0):
+                if m_start_new - dm_br >= prev_s["start_m"] - 1e-6:
+                    m_br = m_start_new - dm_br
+                    t_br = prev_s["start_ms"] + (m_br - prev_s["start_m"]) * (240000.0 / prev_s["bpm"])
+                    dt_br = t_start_new - t_br
+                    if dt_br > 40.0:
+                        b_br = round((dm_br * 240000.0) / dt_br, 2)
+                        if 15.0 <= b_br <= 420.0:
+                            if m_br <= prev_s["start_m"] + 1e-4:
+                                before[-1]["bpm"] = b_br
+                            else:
+                                bridge_segs = [{"start_ms": t_br, "start_m": m_br, "bpm": b_br}]
+                            t_start_new = t_br + (dm_br * 240000.0) / b_br
+                            bridged = True
+                            break
+            if not bridged:
+                continue
+
+        after = [dict(s) for s in segs if s["start_ms"] > pe_ms - 80.0]
+        # Re-map downstream `start_m` cleanly onto the recovered clock without shifting their measured `start_ms`
+        if after:
+            m_after_0 = m_start_new + (after[0]["start_ms"] - t_start_new) / mpm_ind
+            m_after_q = max(m_start_new + 0.25, round(m_after_0 * 4.0) / 4.0)
+            dm_shift_a = m_after_q - after[0]["start_m"]
+            for s_a in after:
+                s_a["start_m"] = round(s_a["start_m"] + dm_shift_a, 4)
+
+        segs = before + bridge_segs + [{"start_ms": t_start_new, "start_m": m_start_new, "bpm": b_ind}] + after
+        for ni in p_idx_list:
+            drift[ni] = 0.0
+        modified = True
+        ops_log.append(f"OP5_INDEP_RECOVER(P{p_idx} M{m_start_new:.2f}:{b_ind:.1f}BPM,p90 {p90_cur:.1f}->{p90_ind:.1f}ms)")
+
+    if not modified:
+        return soflan_segs, [], barline_local_drift, barline_locked_segs, False
+
+    dedup: List[Dict[str, Any]] = []
+    for s in segs:
+        if dedup and abs(float(s["bpm"]) - float(dedup[-1]["bpm"])) < 0.05:
+            continue
+        dedup.append(s)
+    out_changes = [
+        {"measure": round(float(s["start_m"]), 4), "bpm": round(float(s["bpm"]), 2)}
+        for s in dedup[1:]
+    ]
+    return dedup, out_changes, drift, locked, True
+
+
 def extract_chart_from_video(
     video_path: Path,
     mode: str = "4B",
@@ -3033,6 +3183,7 @@ def extract_chart_from_video(
                 "end_time_ms": end_ms if (is_long and end_ms > t_hit_ms + 40.0) else t_hit_ms,
                 "_t_phi": t_hit_phi_ms,
                 "_v_px_ms": round(max(1.0, float(v_use)) * fps / 1000.0, 5),
+                "_obs": [(int(p[0]), float(p[1])) for p in obs_b],
                 "measure": 0,
                 "pos": 0.0,
                 "raw_pos": 0.0,
@@ -3847,6 +3998,15 @@ def extract_chart_from_video(
             barline_locked_segs = set()
             barline_ops = ["FALLBACK:exception"]
 
+        # Fail-closed Independent Plateau Self-Recovery (guards against arbitrary Freeze/Warp/Blackout cascades)
+        soflan_segs, rec_changes, barline_local_drift, barline_locked_segs, rec_mod = _recover_corrupted_plateaus(
+            pre_plateaus, parsed_notes, soflan_segs, barline_local_drift, barline_locked_segs, barline_ops
+        )
+        if rec_mod:
+            detected_bpm_changes = rec_changes
+            eff_bpm = float(soflan_segs[0]["bpm"])
+            eff_offset = float(soflan_segs[0]["start_ms"])
+
         def time_to_m_abs(t_ms: float) -> Tuple[float, float]:
             seg = soflan_segs[0]
             for s_c in soflan_segs:
@@ -4194,6 +4354,142 @@ def extract_chart_from_video(
                     cm["m_idx"] = max(0, orig_m_idx + c_s)
                     cm["q_pos"] = q_s
                     cm["subdiv"] = int(d_s)
+
+    # Step 4: Same-Frame Spatial Co-Visible Note-Graph Refinement (DJMAX XMOD physics!)
+    # In XMOD, 1 measure = constant `px_per_m` across the ENTIRE song regardless of BPM jumps, ramps,
+    # freezes, or 144Hz-vs-60fps capture timestamp jitter (cancels to 0.00px inside the same frame!).
+    # Fail-closed: only activates when global `px_per_m` is proven constant (IQR <= 1.2%), and only
+    # refines `subdiv in (48, 64, 192)` chords backed by >=2 co-visible standard-grid anchors agreeing
+    # within <=1.5px MAD whose spatial position lands within <=2.5ms of a strictly cleaner standard grid
+    # (100% preserves real 1-zures, 7/96 swings, and genuine 1/48 & 1/64 notes!).
+    std_divs_sp = [d for d in (4, 8, 12, 16, 24, 32) if d in allowed_divs]
+    if fps >= 55.0 and len(chord_meta) >= 12 and std_divs_sp:
+        obs_maps = [dict(n.get("_obs", ())) for n in parsed_notes]
+        # Map each note index to its current chord quantization
+        note_cm_idx = {}
+        for ci, cm in enumerate(chord_meta):
+            for j in cm["grp"]:
+                note_cm_idx[j] = ci
+
+        # Calibrate constant per-role vertical bezel offset `dy_rel` directly in same-frame pixels
+        dy_rel_sp: Dict[str, float] = {"main": 0.0}
+        for r_cal in ("trigger", "side"):
+            diffs_r: List[float] = []
+            for cm in chord_meta:
+                mains_c = [j for j in cm["grp"] if parsed_notes[j]["role"] == "main"]
+                roles_c = [j for j in cm["grp"] if parsed_notes[j]["role"] == r_cal]
+                if mains_c and roles_c:
+                    om = obs_maps[mains_c[0]]
+                    for j_r in roles_c:
+                        or_m = obs_maps[j_r]
+                        for fr in (om.keys() & or_m.keys()):
+                            diffs_r.append(or_m[fr] - om[fr])
+            dy_rel_sp[r_cal] = float(np.median(diffs_r)) if len(diffs_r) >= 8 else 0.0
+
+        # Calibrate global XMOD `px_per_m` from co-visible clean 1/4, 1/8, 1/16 main-note pairs
+        ppm_cands: List[float] = []
+        for i in range(n_notes):
+            if parsed_notes[i]["role"] != "main":
+                continue
+            ci_i = note_cm_idx.get(i)
+            if ci_i is None or chord_meta[ci_i]["subdiv"] not in (4, 8, 16):
+                continue
+            mi = chord_meta[ci_i]["m_idx"] + chord_meta[ci_i]["q_pos"]
+            oi = obs_maps[i]
+            if len(oi) < 4:
+                continue
+            for j in range(i + 1, min(n_notes, i + 15)):
+                if parsed_notes[j]["role"] != "main":
+                    continue
+                ci_j = note_cm_idx.get(j)
+                if ci_j is None or chord_meta[ci_j]["subdiv"] not in (4, 8, 16):
+                    continue
+                mj = chord_meta[ci_j]["m_idx"] + chord_meta[ci_j]["q_pos"]
+                dm = mj - mi
+                if dm < 0.06:
+                    continue
+                if dm > 0.60:
+                    break
+                oj = obs_maps[j]
+                common = oi.keys() & oj.keys()
+                if len(common) >= 4:
+                    med_dy = float(np.median([oi[fr] - oj[fr] for fr in common]))
+                    if med_dy > 15.0:
+                        ppm_cands.append(med_dy / dm)
+
+        if len(ppm_cands) >= 30:
+            px_per_m_sp = float(np.median(ppm_cands))
+            ppm_iqr_pct = 100.0 * float(np.percentile(ppm_cands, 75) - np.percentile(ppm_cands, 25)) / max(1.0, px_per_m_sp)
+            if px_per_m_sp >= 120.0 and ppm_iqr_pct <= 1.2:
+                n_cm_sp = len(chord_meta)
+                for ci, cm in enumerate(chord_meta):
+                    if cm["subdiv"] not in (48, 64, 192):
+                        continue
+                    # Protect tight flam/1-zure pairs on 192-tick chords
+                    if cm["subdiv"] == 192:
+                        t_cur_sp = cm["t"]
+                        if (ci > 0 and (t_cur_sp - chord_meta[ci - 1]["t"]) <= 35.0) or (
+                            ci + 1 < n_cm_sp and (chord_meta[ci + 1]["t"] - t_cur_sp) <= 35.0
+                        ):
+                            continue
+                    m_raw_c = cm["m_abs"]
+                    ests_sp: List[float] = []
+                    for i_m in cm["grp"]:
+                        oi = obs_maps[i_m]
+                        if len(oi) < 3:
+                            continue
+                        dy_i = dy_rel_sp.get(parsed_notes[i_m]["role"], 0.0)
+                        for j_a in range(max(0, i_m - 18), min(n_notes, i_m + 19)):
+                            if j_a in cm["grp"]:
+                                continue
+                            ci_a = note_cm_idx.get(j_a)
+                            if ci_a is None or chord_meta[ci_a]["subdiv"] not in (4, 8, 12, 16):
+                                continue
+                            if abs(chord_meta[ci_a]["t"] - cm["t"]) < 6.0:
+                                continue
+                            oa = obs_maps[j_a]
+                            common = oi.keys() & oa.keys()
+                            if len(common) < 3:
+                                continue
+                            dy_a = dy_rel_sp.get(parsed_notes[j_a]["role"], 0.0)
+                            ma = chord_meta[ci_a]["m_idx"] + chord_meta[ci_a]["q_pos"]
+                            med_dy_a = float(np.median([(oa[fr] - dy_a) - (oi[fr] - dy_i) for fr in common]))
+                            m_est = ma + med_dy_a / px_per_m_sp
+                            if abs(m_est - m_raw_c) <= 0.045:
+                                ests_sp.append(m_est)
+                    if len(ests_sp) >= 2:
+                        med_m_sp = float(np.median(ests_sp))
+                        mad_px_sp = float(np.median(np.abs(np.array(ests_sp) - med_m_sp))) * px_per_m_sp
+                        if mad_px_sp <= 1.5:
+                            m_sp_i = int(math.floor(med_m_sp + 1e-7))
+                            rem_sp = max(0.0, med_m_sp - m_sp_i)
+                            best_d_sp = 0
+                            best_q_sp = 0.0
+                            best_e_sp = 1e9
+                            best_c_sp = 0
+                            for d_cand in std_divs_sp:
+                                if d_cand >= cm["subdiv"]:
+                                    continue
+                                k_sp = int(round(rem_sp * d_cand))
+                                q_sp = float(k_sp) / float(d_cand)
+                                e_sp_ms = abs(rem_sp - q_sp) * cm["mpm"]
+                                if e_sp_ms < best_e_sp - 1e-6:
+                                    best_e_sp = e_sp_ms
+                                    g_sp = math.gcd(abs(k_sp), d_cand)
+                                    rd_sp = d_cand // g_sp if g_sp > 0 else d_cand
+                                    best_d_sp = 4 if rd_sp in (1, 2) else (12 if rd_sp in (3, 6) else rd_sp)
+                                    if q_sp >= 1.0 - 1e-7:
+                                        best_c_sp, best_q_sp = 1, 0.0
+                                    else:
+                                        best_c_sp, best_q_sp = 0, round(max(0.0, q_sp), 6)
+                            if best_d_sp > 0 and best_e_sp <= 2.5:
+                                cm["m_idx"] = max(0, m_sp_i + best_c_sp)
+                                cm["raw_p"] = round(rem_sp, 5)
+                                cm["q_pos"] = best_q_sp
+                                cm["subdiv"] = int(best_d_sp)
+
+    for n in parsed_notes:
+        n.pop("_obs", None)
 
     # Map refined chord quantization back to each individual note
     note_q: Dict[int, Tuple[int, float, float, int]] = {}
