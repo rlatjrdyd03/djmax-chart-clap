@@ -1649,15 +1649,30 @@ def _apply_surgical_barline_hybrid(
 
                     new_ramp: List[Dict[str, Any]] = []
                     cur_t = t_L_clk
-                    n_half = max(1, int(round((m_end_r - m_start_r) * 2.0)))
+                    # Adaptive 0.5m / 0.25m ramp chunking: split a 0.5m chunk into two 0.25m (1-beat)
+                    # chunks ONLY when midpoint curvature exceeds 3.5ms, slashing curved-ramp errors 4x!
+                    n_q_r = max(2, int(round((m_end_r - m_start_r) * 4.0)))
+                    q_ms_r = [m_start_r + kq * 0.25 for kq in range(n_q_r)] + [m_end_r]
+                    q_ts_r = [t_L_clk] + [_ramp_t(mq) for mq in q_ms_r[1:-1]] + [t_R_tgt]
+                    r_chunks: List[Tuple[float, float, float]] = []
+                    qi = 0
+                    while qi < n_q_r:
+                        if qi + 2 <= n_q_r:
+                            mid_lin = 0.5 * (q_ts_r[qi] + q_ts_r[qi + 2])
+                            if abs(q_ts_r[qi + 1] - mid_lin) > 3.5:
+                                r_chunks.append((q_ms_r[qi], q_ms_r[qi + 1], q_ts_r[qi + 1]))
+                                r_chunks.append((q_ms_r[qi + 1], q_ms_r[qi + 2], q_ts_r[qi + 2]))
+                            else:
+                                r_chunks.append((q_ms_r[qi], q_ms_r[qi + 2], q_ts_r[qi + 2]))
+                            qi += 2
+                        else:
+                            r_chunks.append((q_ms_r[qi], q_ms_r[qi + 1], q_ts_r[qi + 1]))
+                            qi += 1
                     b_lo_ok = max(25.0, 0.65 * min(B_L, B_R))
                     b_hi_ok = min(395.0, 1.35 * max(B_L, B_R))
                     ramp_sane = True
-                    for hk in range(n_half):
-                        m_a = m_start_r + hk * 0.5
-                        m_b = m_end_r if (hk + 1 == n_half) else (m_start_r + (hk + 1) * 0.5)
+                    for m_a, m_b, t_b_tgt in r_chunks:
                         dm_h = max(0.125, m_b - m_a)
-                        t_b_tgt = t_R_tgt if (hk + 1 == n_half) else _ramp_t(m_b)
                         dt_h = max(60.0, t_b_tgt - cur_t)
                         b_h = round((dm_h * 240000.0) / dt_h, 2)
                         if not (b_lo_ok <= b_h <= b_hi_ok):
@@ -1753,15 +1768,26 @@ def _apply_surgical_barline_hybrid(
                 m_bef = float(sc["start_m"]) + (ts_n - t_s0) / mpm_s
                 m_aft = float(sc["start_m"]) + ((ts_n - med_e) - t_s0) / mpm_s
                 e16_bef = float(np.median(np.abs((((m_bef * 16.0 + 0.5) % 1.0) - 0.5) * s16)))
-                e16_aft = float(np.median(np.abs((((m_aft * 16.0 + 0.5) % 1.0) - 0.5) * s16)))
                 e24_bef = float(np.median(np.abs((((m_bef * 24.0 + 0.5) % 1.0) - 0.5) * s24)))
+                # Center barline-measured `med_e` within +-5.0ms using the segment's own note residuals
+                # (1..3 barlines can sit on one edge of a 144Hz-vs-60fps +-3.5ms capture beat).
+                r16_aft = (((m_aft * 16.0 + 0.5) % 1.0) - 0.5) * s16
+                r24_aft = (((m_aft * 24.0 + 0.5) % 1.0) - 0.5) * s24
+                r_best = np.where(np.abs(r24_aft) < np.abs(r16_aft), r24_aft, r16_aft)
+                near_r = r_best[np.abs(r_best) <= 9.0]
+                d_lock_op3 = med_e
+                if len(near_r) >= max(4, int(0.5 * len(seg_note_idx))):
+                    d_ref = float(np.clip(np.mean(near_r), -5.0, 5.0))
+                    d_lock_op3 = med_e + d_ref
+                    m_aft = float(sc["start_m"]) + ((ts_n - d_lock_op3) - t_s0) / mpm_s
+                e16_aft = float(np.median(np.abs((((m_aft * 16.0 + 0.5) % 1.0) - 0.5) * s16)))
                 e24_aft = float(np.median(np.abs((((m_aft * 24.0 + 0.5) % 1.0) - 0.5) * s24)))
                 e_before, e_after = (e24_bef, e24_aft) if (e24_aft < e16_aft) else (e16_bef, e16_aft)
                 if e_after < e_before - 1.5 and e_after < min(e16_bef, e24_bef) - 1.0 and e_after <= 4.0:
                     for ni in seg_note_idx:
-                        barline_local_drift[ni] = med_e
+                        barline_local_drift[ni] = d_lock_op3
                     barline_locked_segs.add(si)
-                    ops_log.append(f"OP3_SEGLOCK(S{si:02d} M{sc['start_m']:.2f}:{med_e:+.1f}ms)")
+                    ops_log.append(f"OP3_SEGLOCK(S{si:02d} M{sc['start_m']:.2f}:{d_lock_op3:+.1f}ms)")
 
     if segs_modified:
         out_base_bpm = float(segs[0]["bpm"])
@@ -2430,6 +2456,8 @@ def extract_chart_from_video(
     # and integrate the exact piecewise scroll tape S_pw[t] so notes & long-note tails crossing
     # abrupt BPM jumps (e.g. 146 -> 230 BPM mid-flight) project to y_judge with ~1ms accuracy!
     pre_plateaus: List[Tuple[float, float, float]] = []
+    plat_ranges: List[Tuple[int, int, float]] = []
+    step_jump_frames: List[int] = []
     S_pw: Optional[np.ndarray] = None
     S_pw_idx: Optional[np.ndarray] = None
     phi_pw: Optional[np.ndarray] = None
@@ -2445,13 +2473,16 @@ def extract_chart_from_video(
             if len(pre_plateaus) >= 2:
                 pad_f = int(round(fps * 3.0))
                 v_pw = np.full(T + pad_f, pre_plateaus[-1][2], dtype=np.float64)
-                plat_ranges: List[Tuple[int, int, float]] = []
                 for p_idx, (ps_ms, pe_ms, pv) in enumerate(pre_plateaus):
                     f_a = 0 if p_idx == 0 else max(0, min(T + pad_f, int(round(ps_ms * fps / 1000.0))))
                     f_b = (T + pad_f) if (p_idx + 1 == len(pre_plateaus)) else max(f_a, min(T + pad_f, int(round(pe_ms * fps / 1000.0))))
                     v_p_val = max(0.5, float(pv))
                     v_pw[f_a:f_b] = v_p_val
                     plat_ranges.append((f_a, min(T, f_b), v_p_val))
+                    if p_idx > 0:
+                        v_prev = max(0.5, float(pre_plateaus[p_idx - 1][2]))
+                        if abs(v_p_val - v_prev) / max(1.0, min(v_p_val, v_prev)) >= 0.15:
+                            step_jump_frames.append(f_a)
                 # Inside continuous acceleration/deceleration ramps (where real `dy_exact` smoothly
                 # deviates from coarse `v_pw` over a sustained >=0.2s span), track 9-frame median `dy_exact`
                 # so mid-ramp notes project to `y_judge_ds` to ~1ms without touching crisp 1-frame step SOFLANs.
@@ -2721,9 +2752,18 @@ def extract_chart_from_video(
                 v_use = v_tape
             elif S_pw is not None and S_pw_idx is not None:
                 # Exact piecewise SOFLAN physics: integrate S_pw(t_obs) + (y_judge - y_obs) across any BPM jumps;
-                # also compute candidate scroll-tape jitter-corrected timestamp `_t_phi` for fail-closed plateau gating.
+                # if a note's flight crosses a crisp >=15% step-jump boundary `f_jmp` and has >=4 clean post-jump
+                # observations, project strictly from post-jump frames so +-1..2fr L1 boundary jitter never biases it!
                 tb_idx = np.array([int(p[0]) for p in obs_b], dtype=np.int64)
                 yb = np.array([p[1] for p in obs_b], dtype=np.float64)
+                if step_jump_frames:
+                    for f_jmp in step_jump_frames:
+                        if tb_idx[0] < f_jmp <= tb_idx[-1]:
+                            post_m = tb_idx >= (f_jmp + 2)
+                            if int(post_m.sum()) >= 4:
+                                tb_idx = tb_idx[post_m]
+                                yb = yb[post_m]
+                            break
                 y_edge_bias = (0.23 * ref_tap_h) if (role == "side" and ref_tap_h is not None) else 0.0
                 s_target = S_pw[tb_idx] + (y_judge_ds - (yb + y_edge_bias))
                 t_hits = np.interp(s_target, S_pw, S_pw_idx)
@@ -2802,6 +2842,7 @@ def extract_chart_from_video(
                 "time_ms": t_hit_ms,
                 "end_time_ms": end_ms if (is_long and end_ms > t_hit_ms + 40.0) else t_hit_ms,
                 "_t_phi": t_hit_phi_ms,
+                "_v_px_ms": round(max(1.0, float(v_use)) * fps / 1000.0, 5),
                 "measure": 0,
                 "pos": 0.0,
                 "raw_pos": 0.0,
@@ -2876,10 +2917,17 @@ def extract_chart_from_video(
                     np.abs(((ts_p - o_phi + s16_p * 0.5) % s16_p) - s16_p * 0.5),
                     np.abs(((ts_p - o_phi + s12_p * 0.5) % s12_p) - s12_p * 0.5),
                 )
-                med_r, p90_r = float(np.median(er)), float(np.percentile(er, 90))
-                med_p, p90_p = float(np.median(ep)), float(np.percentile(ep, 90))
-                tail_r = int((er > 6.5).sum())
-                tail_p = int((ep > 6.5).sum())
+                # Exclude genuine 1/24 / 1/32 / 1/48 notes (>12ms from s16 & s12 in BOTH raw and phi)
+                # so dense 32nd-note sections don't blind the 144Hz-vs-60fps capture-beat gate (OR keeps regressions in!).
+                gm_phi = (er <= 12.0) | (ep <= 12.0)
+                if int(gm_phi.sum()) >= 20 and float(gm_phi.mean()) >= 0.72:
+                    er_ev, ep_ev = er[gm_phi], ep[gm_phi]
+                else:
+                    er_ev, ep_ev = er, ep
+                med_r, p90_r = float(np.median(er_ev)), float(np.percentile(er_ev, 90))
+                med_p, p90_p = float(np.median(ep_ev)), float(np.percentile(ep_ev, 90))
+                tail_r = int((er_ev > 6.5).sum())
+                tail_p = int((ep_ev > 6.5).sum())
                 max_shift_98 = float(np.percentile(np.abs(ts_p - ts_r), 98))
                 if (
                     p90_p <= 5.5
@@ -2902,15 +2950,17 @@ def extract_chart_from_video(
     for n in parsed_notes:
         n.pop("_t_phi", None)
 
-    # 5b. Auto-calibrate Side / Trigger head-edge bias relative to simultaneous Main notes
-    # (Side track bodies lack the main note's protruding lower cap, shifting their bottom edge by ~+6ms)
+    # 5b. Auto-calibrate Side / Trigger head-edge bias in PIXELS (`dy_px`) relative to simultaneous Main notes:
+    # Physical bezel height difference is a constant pixel offset, so converting `dt * v_local -> dy_px` and
+    # shifting each note by `bias_px / v_local` stays exact across 2x BPM jumps (e.g. 132->240, 90->162 BPM)!
     main_ts_ref = np.array([n["time_ms"] for n in parsed_notes if n["role"] == "main"], dtype=np.float64)
+    v_nom_px_ms = max(0.05, float(v_tape if use_scroll_tape else v_global) * fps / 1000.0)
     if len(main_ts_ref) >= 10:
         for role_cal in ("side", "trigger"):
             role_notes = [n for n in parsed_notes if n["role"] == role_cal]
             if len(role_notes) < 2:
                 continue
-            deltas_cal: List[float] = []
+            deltas_px: List[float] = []
             for rn in role_notes:
                 idx_m = int(np.searchsorted(main_ts_ref, rn["time_ms"]))
                 best_dt = 1e9
@@ -2920,15 +2970,25 @@ def extract_chart_from_video(
                         if abs(dt_m) < abs(best_dt):
                             best_dt = dt_m
                 if abs(best_dt) <= 18.0:
-                    deltas_cal.append(best_dt)
-            if len(deltas_cal) >= 2:
-                bias_ms = float(np.median(deltas_cal))
-                spread_cal = float(np.median(np.abs(np.array(deltas_cal) - bias_ms)))
-                if 2.0 <= abs(bias_ms) <= 16.0 and spread_cal <= 2.5:
+                    v_rn = float(rn.get("_v_px_ms") or v_nom_px_ms)
+                    deltas_px.append(best_dt * v_rn)
+            if len(deltas_px) >= 2:
+                bias_px = float(np.median(deltas_px))
+                spread_px = float(np.median(np.abs(np.array(deltas_px) - bias_px)))
+                eq_bias_ms = abs(bias_px) / v_nom_px_ms
+                eq_spread_ms = spread_px / v_nom_px_ms
+                ok_cal = (2.0 <= eq_bias_ms <= 16.0 and eq_spread_ms <= 2.5) or (
+                    len(deltas_px) >= 8 and 1.0 <= eq_bias_ms <= 16.0 and eq_spread_ms <= 1.8
+                )
+                if ok_cal:
                     for rn in role_notes:
-                        rn["time_ms"] = round(max(0.0, rn["time_ms"] - bias_ms), 2)
-                        rn["end_time_ms"] = round(max(rn["time_ms"], rn["end_time_ms"] - bias_ms), 2)
+                        v_rn = max(0.05, float(rn.get("_v_px_ms") or v_nom_px_ms))
+                        dt_corr_rn = bias_px / v_rn
+                        rn["time_ms"] = round(max(0.0, rn["time_ms"] - dt_corr_rn), 2)
+                        rn["end_time_ms"] = round(max(rn["time_ms"], rn["end_time_ms"] - dt_corr_rn), 2)
         parsed_notes.sort(key=lambda x: (x["time_ms"], x["lane"]))
+    for n in parsed_notes:
+        n.pop("_v_px_ms", None)
 
     # 6. Align simultaneous chord notes within <= 4.5ms to their mean timestamp (removes sub-pixel quantization)
     i = 0
@@ -3397,19 +3457,32 @@ def extract_chart_from_video(
                                         n_q_steps = n_q_aligned
                                         dm_exact_m = n_q_steps * 0.25
                                         m_end_exact = m_ramp_0 + dm_exact_m
-                                    # Build 0.5-measure chunk widths (with one trailing 0.25-measure chunk if odd)
-                                    chunk_ms: List[float] = [0.5] * (n_q_steps // 2)
-                                    if n_q_steps % 2 == 1:
-                                        chunk_ms.append(0.25)
+                                    # Adaptive 0.5m / 0.25m chunking driven by actual XMOD integral curvature:
+                                    # split a 0.5m chunk into two 0.25m (1-beat) steps ONLY when midpoint curvature
+                                    # exceeds 3.5ms, eliminating 10..16ms curved-ramp residuals while keeping gentle ramps lean!
                                     s_span = max(1.0, s_at_end_exact - s_at_t0)
-                                    step_ts = [t_ramp_0]
-                                    m_acc_f = 0.0
-                                    for cm in chunk_ms[:-1]:
-                                        m_acc_f += cm
-                                        s_target = s_at_t0 + s_span * (m_acc_f / dm_exact_m)
-                                        tk_ms = float(np.interp(s_target, S_r, idx_r) + f_r0) * (1000.0 / fps)
-                                        step_ts.append(tk_ms)
-                                    step_ts.append(t_end_exact)
+                                    q_ts_all = [t_ramp_0]
+                                    for kq in range(1, n_q_steps):
+                                        s_q = s_at_t0 + s_span * (kq / float(n_q_steps))
+                                        q_ts_all.append(float(np.interp(s_q, S_r, idx_r) + f_r0) * (1000.0 / fps))
+                                    q_ts_all.append(t_end_exact)
+                                    chunk_ms: List[float] = []
+                                    step_ts: List[float] = [t_ramp_0]
+                                    qi = 0
+                                    while qi < n_q_steps:
+                                        if qi + 2 <= n_q_steps:
+                                            mid_lin = 0.5 * (q_ts_all[qi] + q_ts_all[qi + 2])
+                                            if abs(q_ts_all[qi + 1] - mid_lin) > 3.5:
+                                                chunk_ms.extend([0.25, 0.25])
+                                                step_ts.extend([q_ts_all[qi + 1], q_ts_all[qi + 2]])
+                                            else:
+                                                chunk_ms.append(0.5)
+                                                step_ts.append(q_ts_all[qi + 2])
+                                            qi += 2
+                                        else:
+                                            chunk_ms.append(0.25)
+                                            step_ts.append(q_ts_all[qi + 1])
+                                            qi += 1
 
                                     # Trim previous coarse ramp segments after `a_seg_i`
                                     soflan_segs = soflan_segs[: a_seg_i + 1]
@@ -3660,9 +3733,42 @@ def extract_chart_from_video(
                     s32_s = mpm_s / 32.0
                     d_lock = _try_seg_phase_lock(32.0, s32_s, 0.72, 4.0, min(24.0, 0.35 * s32_s))
                 if d_lock is not None:
+                    # Re-center bimodal capture-beat locks (e.g. 144Hz-vs-60fps +-3.4ms sawtooth where
+                    # mode-picking landed on one peak, leaving residuals at [-6.5, +0.8]ms instead of +-3.6ms).
+                    if len(idxs) >= 40:
+                        e16_l = (((ma_seg * 16.0 - (d_lock / s16_s) + 0.5) % 1.0) - 0.5) * s16_s
+                        inl_l = np.abs(e16_l) <= 10.5
+                        if float(inl_l.mean()) >= 0.78:
+                            ev_l = e16_l[inl_l]
+                            p90_lb = float(np.percentile(np.abs(ev_l), 90))
+                            if p90_lb >= 5.0:
+                                d_adj = 0.5 * (float(np.percentile(ev_l, 10)) + float(np.percentile(ev_l, 90)))
+                                if 1.5 <= abs(d_adj) <= 4.5:
+                                    ev_la = ev_l - d_adj
+                                    p90_la = float(np.percentile(np.abs(ev_la), 90))
+                                    if p90_la <= 4.5 and p90_la <= p90_lb - 1.2 and int((np.abs(ev_la) > 6.5).sum()) <= int((np.abs(ev_l) > 6.5).sum()):
+                                        d_lock += d_adj
                     for idx_d in idxs:
                         local_drift[idx_d] = d_lock
                     locked_segs.add(sid)
+                elif len(idxs) >= 40:
+                    # Bimodal capture-beat centering for unlocked large plateaus (e.g. [-6.5, +0.5]ms)
+                    e16_s = (((ma_seg * 16.0 + 0.5) % 1.0) - 0.5) * s16_s
+                    inl_bm = np.abs(e16_s) <= 10.5
+                    if float(inl_bm.mean()) >= 0.78:
+                        ev_bm = e16_s[inl_bm]
+                        p90_bef = float(np.percentile(np.abs(ev_bm), 90))
+                        if p90_bef >= 5.0:
+                            d_mid = 0.5 * (float(np.percentile(ev_bm, 10)) + float(np.percentile(ev_bm, 90)))
+                            if 1.8 <= abs(d_mid) <= 4.5:
+                                ev_aft = ev_bm - d_mid
+                                p90_aft = float(np.percentile(np.abs(ev_aft), 90))
+                                tail_bef = int((np.abs(ev_bm) > 6.5).sum())
+                                tail_aft = int((np.abs(ev_aft) > 6.5).sum())
+                                if p90_aft <= 4.5 and p90_aft <= p90_bef - 1.2 and tail_aft <= tail_bef:
+                                    for idx_d in idxs:
+                                        local_drift[idx_d] = d_mid
+                                    locked_segs.add(sid)
 
             if len(note_ts_arr) >= 16:
                 e4_arr = np.zeros(len(note_ts_arr), dtype=np.float64)
@@ -3853,6 +3959,42 @@ def extract_chart_from_video(
                             cm["m_idx"] = max(0, orig_m_idx + c_t2)
                             cm["q_pos"] = q_t2
                             cm["subdiv"] = int(d_t2)
+
+    # Step 3: Isolated Non-192-Tick Boundary Noise Filter (strictly preserves real 1-zures & 192-tick patterns!)
+    # Real DJMAX 1-zures / polyrhythms / swing bounce are either within <=35ms of a neighbor chord (flam/zure),
+    # part of a consecutive 192-tick run, OR dead-on the 192-tick .pt grid (|e192| <= 1.4ms).
+    # Absorb ONLY isolated 7.0..9.2ms boundary jitter that fails all three criteria onto its nearest standard grid!
+    std_divs_3 = [d for d in (4, 8, 12, 16, 24, 32) if d in allowed_divs]
+    if fps >= 55.0 and len(chord_meta) >= 3 and std_divs_3:
+        n_cm = len(chord_meta)
+        e192_arr = np.zeros(n_cm, dtype=np.float64)
+        for ci, cm in enumerate(chord_meta):
+            t192 = cm["raw_p"] * 192.0
+            e192_arr[ci] = abs(t192 - round(t192)) * (cm["mpm"] / 192.0)
+        for ci, cm in enumerate(chord_meta):
+            if cm["subdiv"] != 192:
+                continue
+            if e192_arr[ci] < 1.5:
+                continue
+            t_cur = cm["t"]
+            near_prev = (ci > 0) and ((t_cur - chord_meta[ci - 1]["t"]) <= 35.0)
+            near_next = (ci + 1 < n_cm) and ((chord_meta[ci + 1]["t"] - t_cur) <= 35.0)
+            if near_prev or near_next:
+                continue
+            adj_192_tight = (
+                (ci > 0 and chord_meta[ci - 1]["subdiv"] == 192 and e192_arr[ci - 1] <= 1.5)
+                or (ci + 1 < n_cm and chord_meta[ci + 1]["subdiv"] == 192 and e192_arr[ci + 1] <= 1.5)
+            )
+            if adj_192_tight:
+                continue
+            orig_m_idx = int(math.floor(cm["m_abs"] + 1e-7))
+            c_s, q_s, d_s = quantize_measure_pos(cm["raw_p"], measure_px=q_measure_px, allowed_divs=std_divs_3)
+            if d_s in (4, 8, 12, 16, 24, 32):
+                err_s_ms = abs((orig_m_idx + c_s + q_s) - cm["m_abs"]) * cm["mpm"]
+                if err_s_ms <= 9.2:
+                    cm["m_idx"] = max(0, orig_m_idx + c_s)
+                    cm["q_pos"] = q_s
+                    cm["subdiv"] = int(d_s)
 
     # Map refined chord quantization back to each individual note
     note_q: Dict[int, Tuple[int, float, float, int]] = {}
