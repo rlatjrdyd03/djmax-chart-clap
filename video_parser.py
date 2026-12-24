@@ -1833,6 +1833,97 @@ def _apply_surgical_barline_hybrid(
             segs_modified = True
             ops_log.append(f"OP2_EMPTY_GAP(M{m_jump:.2f}:{B_L:.0f}->{B_R:.0f},err={t_R_r5 - t_R_tgt:+.1f}ms)")
 
+    # OP 4: Barline-Proven Plateau BPM Correction (fixes subtle +-5 BPM modulations & LN-wall BPM drift,
+    # e.g. 290->285->280 or 224->220 when barlines tightly agree across >=2..3 intervals and R5 drifted!)
+    for pi_idx, sp in enumerate(spans):
+        if not sp["is_plat"] or sp["dm_tot"] < 2.5:
+            continue
+        if not (sp["n_int"] >= 3 or (sp["n_int"] >= 2 and sp["dm_tot"] >= 6.0)):
+            continue
+        m_s = float(m_bar_abs[sp["s"]])
+        m_e = float(m_bar_abs[sp["e"]])
+        if m_s <= 0.5:
+            continue
+        b_med_raw = float(np.median(sp["bpms"]))
+        b_bar = float(round(b_med_raw)) if abs(b_med_raw - round(b_med_raw)) <= 0.45 else round(b_med_raw, 2)
+        if not (25.0 <= b_bar <= 395.0):
+            continue
+        n_tight_b = sum(1 for bv in sp["bpms"] if abs(bv - b_bar) / max(1.0, b_bar) <= 0.008)
+        if n_tight_b < max(2, len(sp["bpms"]) - 1):
+            continue
+        t_s_b = float(t_bar[sp["s"]])
+        t_e_b = float(t_bar[sp["e"]])
+        b_r5_samples = [_t2m(segs, float(tq))[1] for tq in np.linspace(t_s_b + 100.0, t_e_b - 100.0, 7)]
+        b_r5 = float(np.median(b_r5_samples))
+        if abs(b_r5 - b_bar) < 2.0:
+            continue
+        sp_nts = [float(n["time_ms"]) for n in notes if (t_s_b - 30.0) <= float(n["time_ms"]) <= (t_e_b + 30.0)]
+        if len(sp_nts) < 6:
+            continue
+        mpm_b = 240000.0 / b_bar
+        t_s_tgt = float(
+            np.median([t_bar[k] - (m_bar_abs[k] - m_s) * mpm_b for k in range(sp["s"], sp["e"] + 1)])
+        )
+        e_bef_l, e_aft_l = [], []
+        for nt in sp_nts:
+            mb, bb = _t2m(segs, nt)
+            mp_b = 240000.0 / max(1.0, bb)
+            e16_b = abs((((mb * 16.0 + 0.5) % 1.0) - 0.5) * (mp_b / 16.0))
+            e24_b = abs((((mb * 24.0 + 0.5) % 1.0) - 0.5) * (mp_b / 24.0))
+            e_bef_l.append(min(e16_b, e24_b))
+            ma = m_s + (nt - t_s_tgt) / mpm_b
+            e16_a = abs((((ma * 16.0 + 0.5) % 1.0) - 0.5) * (mpm_b / 16.0))
+            e24_a = abs((((ma * 24.0 + 0.5) % 1.0) - 0.5) * (mpm_b / 24.0))
+            e_aft_l.append(min(e16_a, e24_a))
+        med_bef, p90_bef = float(np.median(e_bef_l)), float(np.percentile(e_bef_l, 90))
+        med_aft, p90_aft = float(np.median(e_aft_l)), float(np.percentile(e_aft_l, 90))
+        if not (p90_aft <= 4.5 and p90_aft <= p90_bef - 1.5 and med_aft <= med_bef + 0.1):
+            continue
+        before = [dict(s) for s in segs if s["start_m"] < m_s - 0.30]
+        if not before:
+            continue
+        t_s_clk = before[-1]["start_ms"] + (m_s - before[-1]["start_m"]) * (240000.0 / before[-1]["bpm"])
+        if abs(t_s_clk - t_s_tgt) > 120.0:
+            continue
+        # Bridge the last 0.25m before `m_s` so the barline-proven plateau starts at exact `t_s_tgt` (0.0ms)
+        # without shifting downstream `after` segments off their measured timestamps!
+        pre_bridge: List[Dict[str, Any]] = []
+        t_plat_start = t_s_clk
+        if abs(t_s_clk - t_s_tgt) > 2.0 and (m_s - before[-1]["start_m"]) >= 0.50:
+            m_br = m_s - 0.25
+            t_br = before[-1]["start_ms"] + (m_br - before[-1]["start_m"]) * (240000.0 / before[-1]["bpm"])
+            dt_br = t_s_tgt - t_br
+            if dt_br > 60.0:
+                b_br = round((0.25 * 240000.0) / dt_br, 2)
+                if 25.0 <= b_br <= 395.0:
+                    pre_bridge.append({"start_ms": t_br, "start_m": m_br, "bpm": b_br})
+                    t_plat_start = t_br + (0.25 * 240000.0) / b_br
+        is_last_sp = (sp["e"] == M - 1) or (pi_idx == len(spans) - 1)
+        if is_last_sp:
+            segs = before + pre_bridge + [{"start_ms": t_plat_start, "start_m": m_s, "bpm": b_bar}]
+        else:
+            t_e_clk = t_plat_start + (m_e - m_s) * mpm_b
+            b_after = float(_t2m(segs, t_e_b + 400.0)[1])
+            after = [dict(s) for s in segs if s["start_m"] > m_e + 0.05]
+            new_mid = [
+                {"start_ms": t_plat_start, "start_m": m_s, "bpm": b_bar},
+                {"start_ms": t_e_clk, "start_m": m_e, "bpm": b_after},
+            ]
+            if after:
+                # Re-anchor cleanly at `after[0]` without shifting downstream timestamps:
+                # absorb any <=25ms clock mismatch over `[m_e, after[0]["start_m"]]` (or reject if large).
+                t_a_exp = t_e_clk + (after[0]["start_m"] - m_e) * (240000.0 / b_after)
+                if abs(t_a_exp - after[0]["start_ms"]) > 25.0:
+                    continue
+                dm_to_a = after[0]["start_m"] - m_e
+                if dm_to_a >= 1.0 and abs(t_a_exp - after[0]["start_ms"]) > 1.5:
+                    b_after_adj = round((dm_to_a * 240000.0) / max(60.0, after[0]["start_ms"] - t_e_clk), 2)
+                    if abs(b_after_adj - b_after) <= 1.0:
+                        new_mid[-1]["bpm"] = b_after_adj
+            segs = before + pre_bridge + new_mid + after
+        segs_modified = True
+        ops_log.append(f"OP4_PLAT_BPM(M{m_s:.1f}..{m_e:.1f}:{b_r5:.1f}->{b_bar:.1f},p90 {p90_bef:.1f}->{p90_aft:.1f}ms)")
+
     if segs_modified:
         dedup_segs: List[Dict[str, Any]] = []
         for s in segs:

@@ -876,7 +876,7 @@ def _extract_ez2pattern_green_bpms(
     g_ch = img_bgr[:, :, 1].astype(np.int16)
     r_ch = img_bgr[:, :, 2].astype(np.int16)
 
-    line_mask = ((g_ch > 180) & (r_ch < 85) & (b_ch < 85)).astype(np.uint8)
+    line_mask = ((g_ch > 160) & (g_ch - r_ch > 55) & (g_ch - b_ch > 65) & (r_ch < 165) & (b_ch < 120)).astype(np.uint8)
     if int(np.count_nonzero(line_mask)) < int(round(60 * scale)):
         return None, []
 
@@ -998,7 +998,7 @@ def _try_parse_ez2pattern_output(
 
     # Disjoint RGB masks for EZ2PATTERN note palette
     mask_gold = (r_ch > 135) & (g_ch > 105) & (r_ch > b_ch * 1.65) & (g_ch > b_ch * 1.35)
-    mask_blue = (b_ch > 125) & (g_ch > 85) & (b_ch > r_ch * 2.15) & (g_ch < b_ch * 0.87)
+    mask_blue = (b_ch > 125) & (g_ch > 85) & (b_ch > r_ch * 1.55) & (b_ch - r_ch > 45) & (g_ch < b_ch * 0.87)
     mask_red = (r_ch > 130) & (r_ch > g_ch * 1.65) & (r_ch > b_ch * 1.65)
     mask_teal = (b_ch > 95) & (g_ch > 95) & (r_ch < 115) & (g_ch > b_ch * 0.86) & (b_ch > r_ch * 1.45)
     mask_main = mask_gold | mask_blue
@@ -1100,17 +1100,27 @@ def _try_parse_ez2pattern_output(
     if not col_records or tick_hits_total < len(col_records) * 2:
         return None
 
-    # All EZ2PATTERN `.output` columns sit flush on one exact horizontal bottom baseline!
-    # Snapping any slightly-noisy bottom tick (e.g. from measure-number text) to the consensus
-    # global bottom baseline prevents clipping notes sitting on the bottom of a column.
+    # Estimate standard 4/4 measure pixel height (median of all measure intervals across columns; 240.0px at 100% zoom)
+    all_intervals_pre = [
+        rec["m_lines"][i + 1] - rec["m_lines"][i]
+        for rec in col_records
+        for i in range(len(rec["m_lines"]) - 1)
+    ]
+    pre_unit_px = float(np.median(all_intervals_pre)) if all_intervals_pre else 240.0
+
+    # All EZ2PATTERN `.output` columns sit flush on one exact horizontal bottom baseline;
+    # snap ONLY genuinely clipped/noisy bottom ticks whose last interval disagrees with `pre_unit_px`
+    # (never alter a clean exact-height bar, e.g. 2px flexbox offset on 5-measure HiDPI columns!).
     if len(col_records) >= 3:
         global_bot_y = float(np.median([rec["m_lines"][-1] for rec in col_records]))
         snap_bot_tol = max(12.0, 12.0 * scale)
         for rec in col_records:
+            last_iv = rec["m_lines"][-1] - rec["m_lines"][-2]
+            if abs(last_iv - pre_unit_px) <= max(1.5, 1.0 * scale):
+                continue
             if abs(rec["m_lines"][-1] - global_bot_y) <= snap_bot_tol:
                 rec["m_lines"][-1] = global_bot_y
 
-    # Estimate standard 4/4 measure pixel height (median of all measure intervals across columns; 240.0px at 100% zoom)
     all_intervals = [
         rec["m_lines"][i + 1] - rec["m_lines"][i]
         for rec in col_records
