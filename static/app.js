@@ -454,25 +454,74 @@
     }
 
     const rows = [
-      { label: "1/4 정박", c: getSubdivColor(4, state.colorMode), v: counts[4] },
-      { label: "1/8 엇박", c: getSubdivColor(8, state.colorMode), v: counts[8] },
-      { label: "1/12 3연음", c: getSubdivColor(12, state.colorMode), v: counts[12] },
-      { label: "1/16 16비트", c: getSubdivColor(16, state.colorMode), v: counts[16] },
-      { label: "1/24 6연음", c: getSubdivColor(24, state.colorMode), v: counts[24] },
-      { label: "1/32 32비트", c: getSubdivColor(32, state.colorMode), v: counts[32] },
-      { label: "1/48 12연음", c: getSubdivColor(48, state.colorMode), v: counts[48] },
-      { label: "1/64 64비트", c: getSubdivColor(64, state.colorMode), v: counts[64] },
-      { label: "기타 (1/64 외)", c: getSubdivColor(192, state.colorMode), v: counts[192] },
-      { label: "롱노트", style: "background:transparent;border:1.5px solid #9aa2b0;box-sizing:border-box", v: longCnt },
-      { label: state.mode === "8B" ? "사이드/트리거" : "사이드 트랙", c: state.mode === "8B" ? "#e83a3e" : "#34c6e2", v: sideCnt + trigCnt },
+      { key: "sub:4", label: "1/4 정박", c: getSubdivColor(4, state.colorMode), v: counts[4] },
+      { key: "sub:8", label: "1/8 엇박", c: getSubdivColor(8, state.colorMode), v: counts[8] },
+      { key: "sub:12", label: "1/12 3연음", c: getSubdivColor(12, state.colorMode), v: counts[12] },
+      { key: "sub:16", label: "1/16 16비트", c: getSubdivColor(16, state.colorMode), v: counts[16] },
+      { key: "sub:24", label: "1/24 6연음", c: getSubdivColor(24, state.colorMode), v: counts[24] },
+      { key: "sub:32", label: "1/32 32비트", c: getSubdivColor(32, state.colorMode), v: counts[32] },
+      { key: "sub:48", label: "1/48 12연음", c: getSubdivColor(48, state.colorMode), v: counts[48] },
+      { key: "sub:64", label: "1/64 64비트", c: getSubdivColor(64, state.colorMode), v: counts[64] },
+      { key: "sub:192", label: "기타 (1/64 외)", c: getSubdivColor(192, state.colorMode), v: counts[192] },
+      { key: "kind:long", label: "롱노트", style: "background:transparent;border:1.5px solid #9aa2b0;box-sizing:border-box", v: longCnt },
+      { key: "role:special", label: state.mode === "8B" ? "사이드/트리거" : "사이드 트랙", c: state.mode === "8B" ? "#e83a3e" : "#34c6e2", v: sideCnt + trigCnt },
     ];
 
     el.subdivStatsGrid.innerHTML = rows.map((r) => `
-      <div class="stat-cell">
+      <button type="button" class="stat-cell${r.v > 0 ? " stat-clickable" : ""}" data-stat-key="${r.key}" data-stat-label="${r.label}" ${r.v > 0 ? 'title="클릭: 다음 해당 노트로 이동 (Shift+클릭: 이전)"' : "disabled"}>
         <span class="stat-tag"><span class="swatch" style="${r.style || `background:${r.c}`}"></span>${r.label}</span>
         <span class="mono">${r.v}</span>
-      </div>
+      </button>
     `).join("");
+  }
+
+  function jumpToStatCategory(statKey, label, reverse = false) {
+    if (!state.notes.length || !statKey) return;
+    const matchFn = (n) => {
+      if (statKey === "kind:long") return n.kind === "long";
+      if (statKey === "role:special") return n.role === "side" || n.role === "trigger";
+      if (statKey.startsWith("sub:")) {
+        const target = Number(statKey.slice(4));
+        const d = n.subdivision || 16;
+        if (target === 192) return ![4, 8, 12, 16, 24, 32, 48, 64].includes(d);
+        return d === target;
+      }
+      return false;
+    };
+    const targets = [];
+    for (const n of state.notes) {
+      if (!matchFn(n)) continue;
+      if (!targets.length || Math.abs(n.time_ms - targets[targets.length - 1].time_ms) >= 6) {
+        targets.push(n);
+      }
+    }
+    if (!targets.length) return;
+    const curMs = getCurrentSongMs();
+    let idx = 0;
+    if (reverse) {
+      idx = targets.length - 1;
+      for (let i = targets.length - 1; i >= 0; i--) {
+        if (targets[i].time_ms < curMs - 15) {
+          idx = i;
+          break;
+        }
+      }
+    } else {
+      idx = 0;
+      for (let i = 0; i < targets.length; i++) {
+        if (targets[i].time_ms > curMs + 15) {
+          idx = i;
+          break;
+        }
+      }
+    }
+    const chosen = targets[idx];
+    seekToMs(chosen.time_ms, false);
+    if (state.activeTab === "image") {
+      centerImageOnPlayhead();
+    }
+    const mNum = (chosen.measure || 0) + 1;
+    setStatus(`[${label}] ${idx + 1}/${targets.length} — M${String(mNum).padStart(3, "0")} (${(chosen.time_ms / 1000).toFixed(2)}s) · 클릭: 다음 / Shift+클릭: 이전`);
   }
 
   // WebAudio Engine
@@ -2601,6 +2650,12 @@
       state.imgZoom = nextZ;
     }, { passive: false });
     el.chkShowOverlay.addEventListener("change", () => { state.showOverlay = el.chkShowOverlay.checked; });
+    el.subdivStatsGrid.addEventListener("click", (e) => {
+      const btn = e.target.closest(".stat-cell.stat-clickable");
+      if (!btn) return;
+      jumpToStatCategory(btn.dataset.statKey, btn.dataset.statLabel || "", e.shiftKey);
+    });
+
     el.btnImgJumpPlayhead.addEventListener("click", centerImageOnPlayhead);
     el.btnImgFit.addEventListener("click", fitImageViewport);
     el.btnImg100.addEventListener("click", () => { state.imgZoom = 1.0; state.imgPanX = 20; state.imgPanY = 20; });

@@ -579,11 +579,34 @@ input[type="checkbox"] {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  width: 100%;
   padding: 3px 6px;
   background: var(--bg-input);
   border: 1px solid var(--border);
   border-radius: 2px;
   font-size: 11px;
+  color: inherit;
+  font-family: inherit;
+  text-align: left;
+  transition: border-color 0.12s ease, background 0.12s ease;
+}
+
+.stat-cell:disabled {
+  opacity: 0.72;
+  cursor: default;
+}
+
+.stat-cell.stat-clickable {
+  cursor: pointer;
+}
+
+.stat-cell.stat-clickable:hover {
+  border-color: var(--accent);
+  background: var(--bg-hover);
+}
+
+.stat-cell.stat-clickable:active {
+  background: var(--bg-panel-2);
 }
 
 .stat-tag {
