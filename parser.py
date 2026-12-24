@@ -1196,11 +1196,11 @@ def _try_parse_ez2pattern_output(
                 q = float(k) / float(micro_d)
                 if abs(raw_p - q) * unit_measure_px <= tol_micro:
                     if q >= 1.0 - 1e-7:
-                        return 1, 0.0, 64
-                    return 0, round(max(0.0, q), 6), 64
+                        return 1, 0.0, 4
+                    return 0, round(max(0.0, q), 6), 192
             if raw_p >= 1.0 - 1e-7:
-                return 1, 0.0, 64
-            return 0, round(max(0.0, raw_p), 6), 64
+                return 1, 0.0, 4
+            return 0, round(max(0.0, raw_p), 6), 192
 
         ln_min_px = max(7.5, 8.0 * scale)
         carry_tol = max(2.5, 2.5 * scale)
@@ -1337,12 +1337,17 @@ def _try_parse_ez2pattern_output(
 
     subdiv_counts: Dict[str, int] = {}
     role_counts = {"main": 0, "side": 0, "trigger": 0, "long": 0}
+    other_192_cnt = 0
     for n in parsed_notes:
         sk = str(n["subdivision"])
         subdiv_counts[sk] = subdiv_counts.get(sk, 0) + 1
         role_counts[n["role"]] = role_counts.get(n["role"], 0) + 1
         if n["kind"] == "long":
             role_counts["long"] += 1
+        if int(n["subdivision"]) == 192:
+            n["other_reason"] = "real"
+            n["other_detail"] = "평면 채보 1/64 외 비정박 (96/192틱)"
+            other_192_cnt += 1
 
     return {
         "mode": mode,
@@ -1367,6 +1372,13 @@ def _try_parse_ez2pattern_output(
             "source": "ez2pattern_png_cv",
             "auto_bpm_detected": det_base_bpm is not None,
             "auto_bpm_changes_count": len(det_bpm_changes),
+            "other_diagnostics": {
+                "total": other_192_cnt,
+                "real": other_192_cnt,
+                "physics": 0,
+                "uncertain": 0,
+                "audio_checked": False,
+            },
         },
     }
 
@@ -1740,12 +1752,26 @@ def parse_plane_chart_image(
 
     subdiv_counts: Dict[str, int] = {}
     role_counts = {"main": 0, "side": 0, "trigger": 0, "long": 0}
+    other_192_cnt = 0
     for n in parsed_notes:
         sk = str(n["subdivision"])
         subdiv_counts[sk] = subdiv_counts.get(sk, 0) + 1
         role_counts[n["role"]] = role_counts.get(n["role"], 0) + 1
         if n["kind"] == "long":
             role_counts["long"] += 1
+        if int(n["subdivision"]) == 192:
+            n["other_reason"] = "real"
+            n["other_detail"] = "평면 채보 1/64 외 비정박"
+            other_192_cnt += 1
+
+    col_meta = dict(col_meta)
+    col_meta["other_diagnostics"] = {
+        "total": other_192_cnt,
+        "real": other_192_cnt,
+        "physics": 0,
+        "uncertain": 0,
+        "audio_checked": False,
+    }
 
     return {
         "mode": mode,

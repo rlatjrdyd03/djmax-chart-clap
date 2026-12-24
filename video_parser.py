@@ -4052,6 +4052,14 @@ def extract_chart_from_video(
         default=1,
     )
 
+    other_diag = _diagnose_other_notes(
+        video_path=video_path,
+        parsed_notes=parsed_notes,
+        base_bpm=float(eff_bpm),
+        offset_ms=float(eff_offset),
+        bpm_changes=detected_bpm_changes,
+    )
+
     return {
         "mode": mode,
         "base_bpm": float(eff_bpm),
@@ -4084,7 +4092,173 @@ def extract_chart_from_video(
             "barline_hybrid_active": bool(barline_hybrid_active),
             "barline_count": int(barline_count),
             "barline_ops": list(barline_ops),
+            "other_diagnostics": other_diag,
         },
+    }
+
+
+def _diagnose_other_notes(
+    video_path: Path,
+    parsed_notes: List[Dict[str, Any]],
+    base_bpm: float,
+    offset_ms: float,
+    bpm_changes: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """
+    Non-destructive diagnostic classifier for `subdivision == 192` ("기타 (1/64 외)") notes.
+    Combines structural signals (SOFLAN ramp/jump proximity, exact 192-tick grid fit, cross-measure
+    repetition, <=35ms flam/1-zure spacing) with optional 2ms percussive audio onset cross-checking
+    to label each 192-tick note as `real` (실제 비정박 의심), `physics` (변속·경계 오차 의심),
+    or `uncertain` (확인 필요). Never alters note timings or subdivisions.
+    """
+    notes_192 = [n for n in parsed_notes if int(n.get("subdivision", 0)) == 192]
+    if not notes_192:
+        return {"total": 0, "real": 0, "physics": 0, "uncertain": 0, "audio_checked": False}
+
+    segs: List[Dict[str, float]] = [{"start_m": 0.0, "bpm": float(base_bpm), "start_ms": float(offset_ms)}]
+    t_acc = float(offset_ms)
+    m_acc = 0.0
+    cur_b = float(base_bpm)
+    for bc in bpm_changes:
+        bm = float(bc["measure"])
+        t_acc += (bm - m_acc) * (240000.0 / max(1.0, cur_b))
+        m_acc = bm
+        cur_b = float(bc["bpm"])
+        segs.append({"start_m": m_acc, "bpm": cur_b, "start_ms": t_acc})
+    for si, s in enumerate(segs):
+        s["end_m"] = segs[si + 1]["start_m"] if (si + 1 < len(segs)) else 1e9
+        s["len_m"] = s["end_m"] - s["start_m"]
+
+    # Cross-measure 192-tick repetition map (real swing / 1-zure phrases repeat across measures)
+    tick_meas: Dict[int, set] = {}
+    for n in notes_192:
+        tk = int(round(float(n.get("raw_pos", n.get("pos", 0.0))) * 192.0)) % 192
+        tick_meas.setdefault(tk, set()).add(int(n.get("measure", 0)))
+
+    ch_ts: List[float] = []
+    for n in parsed_notes:
+        nt = float(n["time_ms"])
+        if not ch_ts or abs(nt - ch_ts[-1]) > 5.0:
+            ch_ts.append(nt)
+    ch_ts_arr = np.array(ch_ts, dtype=np.float64)
+
+    # Lightweight 2ms percussive audio onset envelope (~0.15s via ffmpeg mono 22kHz)
+    flux: Optional[np.ndarray] = None
+    hop_ms = (44 * 1000.0) / 22050.0
+    try:
+        cmd = [
+            imageio_ffmpeg.get_ffmpeg_exe(), "-v", "error", "-i", str(video_path),
+            "-vn", "-ac", "1", "-ar", "22050", "-f", "f32le", "pipe:1",
+        ]
+        raw_aud = subprocess.check_output(cmd, timeout=20)
+        y = np.frombuffer(raw_aud, dtype=np.float32)
+        if y.size >= 1024:
+            hp = np.diff(y, prepend=y[0])
+            n_fr = hp.size // 44
+            frames = hp[: n_fr * 44].reshape(n_fr, 44)
+            rms = np.sqrt(np.mean(frames * frames, axis=1) + 1e-10)
+            le = np.log1p(rms * 50.0)
+            fl = np.maximum(0.0, np.diff(le, prepend=le[0]))
+            p95 = float(np.percentile(fl, 95)) + 1e-6
+            flux = fl / p95
+    except Exception:
+        flux = None
+
+    def _audio_vote(t_raw_ms: float, t_grid_ms: float) -> Optional[str]:
+        if flux is None or flux.size < 16:
+            return None
+        nf = flux.size
+        rad = max(1, int(round(3.5 / hop_ms)))
+        c_r = int(round(t_raw_ms / hop_ms))
+        c_g = int(round(t_grid_ms / hop_ms))
+        p_r = float(np.max(flux[max(0, c_r - rad):min(nf, c_r + rad + 1)])) if 0 <= c_r < nf else 0.0
+        p_g = float(np.max(flux[max(0, c_g - rad):min(nf, c_g + rad + 1)])) if 0 <= c_g < nf else 0.0
+        if max(p_r, p_g) >= 0.35 and abs(p_r - p_g) >= 0.12:
+            return "raw" if p_r > p_g else "grid"
+        return None
+
+    cnt_real = 0
+    cnt_phys = 0
+    cnt_unc = 0
+    for n in notes_192:
+        raw_p = float(n.get("raw_pos", n.get("pos", 0.0)))
+        m_abs = float(n["measure"]) + raw_p
+        seg_i = 0
+        for si, s in enumerate(segs):
+            if m_abs >= s["start_m"] - 1e-6:
+                seg_i = si
+            else:
+                break
+        seg = segs[seg_i]
+        mpm = 240000.0 / max(1.0, seg["bpm"])
+        t_raw = seg["start_ms"] + (m_abs - seg["start_m"]) * mpm
+
+        in_ramp = (len(segs) > 1) and (seg["len_m"] <= 1.05)
+        dist_prev = (m_abs - seg["start_m"]) if seg_i > 0 else 999.0
+        dist_next = (seg["end_m"] - m_abs) if (seg_i + 1 < len(segs)) else 999.0
+        near_jump = (len(segs) > 1) and (min(dist_prev, dist_next) <= 0.30)
+
+        best_err_ms = 1e9
+        best_div = 16
+        for d in (4, 8, 12, 16, 24, 32):
+            q = round(raw_p * d) / float(d)
+            e_ms = (raw_p - q) * mpm
+            if abs(e_ms) < abs(best_err_ms):
+                best_err_ms = e_ms
+                best_div = d
+        t_grid = t_raw - best_err_ms
+
+        t192 = raw_p * 192.0
+        tk192 = int(round(t192)) % 192
+        e192_ms = abs(t192 - round(t192)) * (mpm / 192.0)
+        rep_cnt = len(tick_meas.get(tk192, set()))
+
+        idx_c = int(np.searchsorted(ch_ts_arr, float(n["time_ms"])))
+        gap = 999.0
+        for j in (idx_c - 1, idx_c, idx_c + 1):
+            if 0 <= j < ch_ts_arr.size:
+                dg = abs(float(ch_ts_arr[j]) - float(n["time_ms"]))
+                if 5.0 < dg < gap:
+                    gap = dg
+
+        aud = _audio_vote(t_raw, t_grid)
+
+        if in_ramp or near_jump:
+            reason = "physics"
+            base_lbl = "변속 램프 구간" if in_ramp else "급변속 경계"
+            aud_lbl = " · 오디오 정박 일치" if aud == "grid" else ""
+            detail = f"{base_lbl} (1/{best_div}에서 {best_err_ms:+.1f}ms{aud_lbl})"
+            cnt_phys += 1
+        elif gap <= 35.0:
+            reason = "real"
+            detail = f"1즈레/플램 근접 (간격 {gap:.0f}ms)"
+            cnt_real += 1
+        elif rep_cnt >= 2 and (len(segs) == 1 or aud != "grid"):
+            reason = "real"
+            detail = f"정속 192틱 반복 ({tk192}/192 · {rep_cnt}마디)"
+            cnt_real += 1
+        elif aud == "grid" and abs(best_err_ms) <= 11.5 and gap > 35.0 and (len(segs) > 1 or e192_ms > 1.5):
+            reason = "physics"
+            detail = f"캡처 지터 의심 (1/{best_div} {best_err_ms:+.1f}ms · 오디오 정박)"
+            cnt_phys += 1
+        elif (e192_ms <= 1.5 and abs(best_err_ms) >= 9.0) or aud == "raw":
+            reason = "real"
+            detail = f"정속 비정박 ({tk192}/192" + (" · 오디오 비정박" if aud == "raw" else "") + ")"
+            cnt_real += 1
+        else:
+            reason = "uncertain"
+            detail = f"경계 확인 필요 (1/{best_div}에서 {best_err_ms:+.1f}ms)"
+            cnt_unc += 1
+
+        n["other_reason"] = reason
+        n["other_detail"] = detail
+
+    return {
+        "total": len(notes_192),
+        "real": cnt_real,
+        "physics": cnt_phys,
+        "uncertain": cnt_unc,
+        "audio_checked": bool(flux is not None),
     }
 
 

@@ -609,6 +609,75 @@ input[type="checkbox"] {
   background: var(--bg-panel-2);
 }
 
+/* Other (192-tick) Cause Diagnostics Bar */
+.other-diag-row {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-top: 2px;
+  padding: 4px 6px;
+  background: rgba(255, 255, 255, 0.025);
+  border: 1px dashed var(--border);
+  border-radius: 3px;
+}
+
+.other-diag-label {
+  font-size: 10px;
+  color: var(--text-dim);
+  white-space: nowrap;
+}
+
+.other-diag-pills {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 4px;
+}
+
+.diag-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 6px;
+  border-radius: 2px;
+  border: 1px solid var(--border);
+  background: var(--bg-input);
+  color: var(--text);
+  font-size: 10px;
+  font-family: inherit;
+  cursor: pointer;
+  transition: border-color 0.12s ease, background 0.12s ease;
+}
+
+.diag-pill b {
+  font-family: var(--font-mono);
+  font-weight: 600;
+}
+
+.diag-pill.diag-real {
+  border-color: rgba(84, 214, 174, 0.45);
+  color: #8ee8cc;
+  background: rgba(84, 214, 174, 0.08);
+}
+
+.diag-pill.diag-physics {
+  border-color: rgba(244, 162, 76, 0.5);
+  color: #f6c48a;
+  background: rgba(244, 162, 76, 0.09);
+}
+
+.diag-pill.diag-unc {
+  border-color: rgba(154, 162, 176, 0.4);
+  color: #c1c7d2;
+}
+
+.diag-pill:hover {
+  border-color: var(--accent);
+  background: var(--bg-hover);
+}
+
 .stat-tag {
   display: inline-flex;
   align-items: center;

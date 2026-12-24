@@ -438,6 +438,7 @@
       : "변속 추가";
 
     const counts = { 4: 0, 8: 0, 12: 0, 16: 0, 24: 0, 32: 0, 48: 0, 64: 0, 192: 0 };
+    const otherDiag = { real: 0, physics: 0, uncertain: 0 };
     let sideCnt = 0;
     let trigCnt = 0;
     let longCnt = 0;
@@ -447,6 +448,11 @@
         counts[d]++;
       } else {
         counts[192]++;
+      }
+      if (![4, 8, 12, 16, 24, 32, 48, 64].includes(d)) {
+        const rsn = n.other_reason || "uncertain";
+        if (Object.prototype.hasOwnProperty.call(otherDiag, rsn)) otherDiag[rsn]++;
+        else otherDiag.uncertain++;
       }
       if (n.role === "side") sideCnt++;
       if (n.role === "trigger") trigCnt++;
@@ -467,12 +473,29 @@
       { key: "role:special", label: state.mode === "8B" ? "사이드/트리거" : "사이드 트랙", c: state.mode === "8B" ? "#e83a3e" : "#34c6e2", v: sideCnt + trigCnt },
     ];
 
+    let diagHtml = "";
+    if (counts[192] > 0) {
+      const pills = [];
+      if (otherDiag.real > 0) {
+        pills.push(`<button type="button" class="diag-pill diag-real" data-stat-key="other:real" data-stat-label="실제 비정박 의심" title="클릭: 실제 1즈레/스윙/192틱 의심 노트로 이동 (Shift+클릭: 이전)">실제 비정박 <b>${otherDiag.real}</b></button>`);
+      }
+      if (otherDiag.physics > 0) {
+        pills.push(`<button type="button" class="diag-pill diag-physics" data-stat-key="other:physics" data-stat-label="변속·캡처 오차 의심" title="클릭: 변속 램프·경계·캡처 지터 의심 노트로 이동 (Shift+클릭: 이전)">변속·오차 의심 <b>${otherDiag.physics}</b></button>`);
+      }
+      if (otherDiag.uncertain > 0) {
+        pills.push(`<button type="button" class="diag-pill diag-unc" data-stat-key="other:uncertain" data-stat-label="기타 확인 필요" title="클릭: 경계 확인이 필요한 기타 노트로 이동 (Shift+클릭: 이전)">확인 필요 <b>${otherDiag.uncertain}</b></button>`);
+      }
+      if (pills.length > 0) {
+        diagHtml = `<div class="other-diag-row"><span class="other-diag-label">기타 추정</span><div class="other-diag-pills">${pills.join("")}</div></div>`;
+      }
+    }
+
     el.subdivStatsGrid.innerHTML = rows.map((r) => `
       <button type="button" class="stat-cell${r.v > 0 ? " stat-clickable" : ""}" data-stat-key="${r.key}" data-stat-label="${r.label}" ${r.v > 0 ? 'title="클릭: 다음 해당 노트로 이동 (Shift+클릭: 이전)"' : "disabled"}>
         <span class="stat-tag"><span class="swatch" style="${r.style || `background:${r.c}`}"></span>${r.label}</span>
         <span class="mono">${r.v}</span>
       </button>
-    `).join("");
+    `).join("") + diagHtml;
   }
 
   function jumpToStatCategory(statKey, label, reverse = false) {
@@ -480,6 +503,12 @@
     const matchFn = (n) => {
       if (statKey === "kind:long") return n.kind === "long";
       if (statKey === "role:special") return n.role === "side" || n.role === "trigger";
+      if (statKey.startsWith("other:")) {
+        const d = n.subdivision || 16;
+        if ([4, 8, 12, 16, 24, 32, 48, 64].includes(d)) return false;
+        const rsn = n.other_reason || "uncertain";
+        return rsn === statKey.slice(6);
+      }
       if (statKey.startsWith("sub:")) {
         const target = Number(statKey.slice(4));
         const d = n.subdivision || 16;
@@ -521,7 +550,8 @@
       centerImageOnPlayhead();
     }
     const mNum = (chosen.measure || 0) + 1;
-    setStatus(`[${label}] ${idx + 1}/${targets.length} — M${String(mNum).padStart(3, "0")} (${(chosen.time_ms / 1000).toFixed(2)}s) · 클릭: 다음 / Shift+클릭: 이전`);
+    const detailStr = chosen.other_detail ? ` · ${chosen.other_detail}` : "";
+    setStatus(`[${label}] ${idx + 1}/${targets.length} — M${String(mNum).padStart(3, "0")} (${(chosen.time_ms / 1000).toFixed(2)}s)${detailStr} · 클릭: 다음 / Shift+클릭: 이전`);
   }
 
   // WebAudio Engine
@@ -2651,7 +2681,7 @@
     }, { passive: false });
     el.chkShowOverlay.addEventListener("change", () => { state.showOverlay = el.chkShowOverlay.checked; });
     el.subdivStatsGrid.addEventListener("click", (e) => {
-      const btn = e.target.closest(".stat-cell.stat-clickable");
+      const btn = e.target.closest(".stat-cell.stat-clickable, .diag-pill");
       if (!btn) return;
       jumpToStatCategory(btn.dataset.statKey, btn.dataset.statLabel || "", e.shiftKey);
     });
