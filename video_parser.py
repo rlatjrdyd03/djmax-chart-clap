@@ -22,6 +22,8 @@ import subprocess
 import cv2
 import imageio_ffmpeg
 import numpy as np
+from scipy import sparse as sp_sparse
+from scipy.sparse.linalg import spsolve as sp_spsolve
 
 from parser import quantize_measure_pos
 
@@ -1204,6 +1206,7 @@ def _extract_barlines_fast(
             "med_hp": float(np.median([p[2] for p in tr])),
             "med_wf": float(np.median([p[3] for p in tr])),
             "n_obs": len(tr),
+            "obs": [(int(p[0]), float(p[1])) for p in tr],
         })
 
     valid.sort(key=lambda x: x["t_cross_ms"])
@@ -1548,6 +1551,7 @@ def _apply_surgical_barline_hybrid(
     user_base_bpm: Optional[float] = None,
     S_pw: Optional[np.ndarray] = None,
     S_pw_idx: Optional[np.ndarray] = None,
+    bar_spatial_out: Optional[Dict[str, Any]] = None,
 ) -> Tuple[bool, int, float, float, List[Dict[str, Any]], List[Dict[str, Any]], np.ndarray, set, List[str]]:
     """
     Surgical In-Game Barline Hybrid Tracker fused on top of the note-velocity SOFLAN clock:
@@ -1645,6 +1649,11 @@ def _apply_surgical_barline_hybrid(
     r5_ms = [_t2m(segs, float(t_bar[i]))[0] - float(m_bar_rel[i]) for i in range(open_sp["s"], open_sp["e"] + 1)]
     m_shift = round(float(np.median(r5_ms)) * 4.0) / 4.0
     m_bar_abs = m_bar_rel + m_shift
+    if bar_spatial_out is not None:
+        bar_spatial_out["p_meas"] = float(p_meas)
+        bar_spatial_out["bar_mult"] = float(bar_mult)
+        bar_spatial_out["m_bar_abs"] = m_bar_abs.copy()
+        bar_spatial_out["clean"] = clean
 
     ops_log: List[str] = []
     segs_modified = False
@@ -2012,6 +2021,8 @@ def _recover_corrupted_plateaus(
     barline_local_drift: np.ndarray,
     barline_locked_segs: set,
     ops_log: List[str],
+    v_open: Optional[float] = None,
+    base_bpm_ref: Optional[float] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], np.ndarray, set, bool]:
     """
     Fail-closed Independent Plateau Self-Recovery:
@@ -2062,32 +2073,77 @@ def _recover_corrupted_plateaus(
         if p90_cur <= 5.0:
             continue
 
-        # 2) Independently estimate (b_ind, off_ind) from THIS plateau's own notes alone
+        # 2) Independently estimate (b_ind, off_ind) from THIS plateau's own notes alone,
+        #    also scanning integer BPMs within +-7% of the physical XMOD velocity BPM
+        #    `base_bpm_ref * (pv / v_open)` (which handles 1-frame integer scroll-speed bias
+        #    like 15.69->16.00 px/f, sparse 3-beat LN walls with >800ms IOIs, and prevents
+        #    triplet endings from aliasing to a 3/4 harmonic like 165 vs 220 BPM).
         p_notes_view = [parsed_notes[ni] for ni in p_idx_list]
-        b_est, off_ind = _estimate_bpm_and_offset(p_notes_view, user_bpm=None)
-        b_ind = float(round(b_est)) if abs(b_est - round(b_est)) <= 0.45 else round(float(b_est), 2)
-        if not (25.0 <= b_ind <= 395.0):
-            continue
-        # Match octave to existing local BPM if cleanly 0.5x or 2x
         _, b_loc_ref = _t2m_loc(segs, 0.5 * (ps_ms + pe_ms))
-        if 0.46 <= (b_ind / max(1.0, b_loc_ref)) <= 0.54 and (b_ind * 2.0 <= 395.0):
-            b_ind *= 2.0
-        elif 1.85 <= (b_ind / max(1.0, b_loc_ref)) <= 2.15 and (b_ind * 0.5 >= 25.0):
-            b_ind *= 0.5
-        _, off_ind = _estimate_bpm_and_offset(p_notes_view, user_bpm=b_ind)
 
+        def _eval_cand_bpm(b_val: float) -> Tuple[float, float, float]:
+            _, off_v = _estimate_bpm_and_offset(p_notes_view, user_bpm=b_val)
+            mpm_v = 240000.0 / b_val
+            errs_v = []
+            for ni in p_idx_list:
+                ma_v = (float(parsed_notes[ni]["time_ms"]) - off_v) / mpm_v
+                e16_v = abs((((ma_v * 16.0 + 0.5) % 1.0) - 0.5) * (mpm_v / 16.0))
+                e24_v = abs((((ma_v * 24.0 + 0.5) % 1.0) - 0.5) * (mpm_v / 24.0))
+                errs_v.append(min(e16_v, e24_v))
+            return off_v, float(np.median(errs_v)), float(np.percentile(errs_v, 90))
+
+        # Count distinct chord onsets (>25ms apart) & span so short sparse plateaus cannot overfit
+        p_ts_sorted = sorted(float(parsed_notes[ni]["time_ms"]) for ni in p_idx_list)
+        n_uniq_ch = 0
+        last_ch_t = -1e9
+        for t_p in p_ts_sorted:
+            if t_p - last_ch_t > 25.0:
+                n_uniq_ch += 1
+                last_ch_t = t_p
+        p_span_ms = (p_ts_sorted[-1] - p_ts_sorted[0]) if len(p_ts_sorted) >= 2 else 0.0
+
+        best_choice: Optional[Tuple[float, float, float, float, bool]] = None
+        if (
+            v_open is not None
+            and base_bpm_ref is not None
+            and v_open > 0.5
+            and _pv > 0.5
+            and n_uniq_ch >= 5
+            and p_span_ms >= 1500.0
+        ):
+            bv_raw = float(base_bpm_ref) * (float(_pv) / float(v_open))
+            bv_lo = max(25, int(math.floor(bv_raw * 0.93)))
+            bv_hi = min(395, int(math.ceil(bv_raw * 1.07)))
+            vel_best: Optional[Tuple[float, float, float, float]] = None
+            for b_int in range(bv_lo, bv_hi + 1):
+                b_c = float(b_int)
+                off_c, med_c, p90_c = _eval_cand_bpm(b_c)
+                if p90_c <= 3.0 and med_c <= 1.2 and p90_c <= 0.40 * p90_cur:
+                    if vel_best is None or (p90_c < vel_best[3] - 0.15) or (
+                        abs(p90_c - vel_best[3]) <= 0.15
+                        and (med_c < vel_best[2] - 0.08 or (abs(med_c - vel_best[2]) <= 0.08 and abs(b_c - bv_raw) < abs(vel_best[0] - bv_raw)))
+                    ):
+                        vel_best = (b_c, off_c, med_c, p90_c)
+            if vel_best is not None:
+                best_choice = (vel_best[0], vel_best[1], vel_best[2], vel_best[3], True)
+
+        if best_choice is None:
+            b_est, _ = _estimate_bpm_and_offset(p_notes_view, user_bpm=None)
+            b_est_q = float(round(b_est)) if abs(b_est - round(b_est)) <= 0.45 else round(float(b_est), 2)
+            if 25.0 <= b_est_q <= 395.0:
+                if 0.46 <= (b_est_q / max(1.0, b_loc_ref)) <= 0.54 and (b_est_q * 2.0 <= 395.0):
+                    b_est_q *= 2.0
+                elif 1.85 <= (b_est_q / max(1.0, b_loc_ref)) <= 2.15 and (b_est_q * 0.5 >= 25.0):
+                    b_est_q *= 0.5
+                off_c, med_c, p90_c = _eval_cand_bpm(b_est_q)
+                if p90_c <= 2.8 and med_c <= 1.2 and p90_c <= 0.50 * p90_cur:
+                    best_choice = (b_est_q, off_c, med_c, p90_c, False)
+
+        if best_choice is None:
+            continue
+        b_ind, off_ind, med_ind, p90_ind, _ = best_choice
         mpm_ind = 240000.0 / b_ind
         beat_ind = mpm_ind * 0.25
-        ind_errs = []
-        for ni in p_idx_list:
-            ma = (float(parsed_notes[ni]["time_ms"]) - off_ind) / mpm_ind
-            e16 = abs((((ma * 16.0 + 0.5) % 1.0) - 0.5) * (mpm_ind / 16.0))
-            e24 = abs((((ma * 24.0 + 0.5) % 1.0) - 0.5) * (mpm_ind / 24.0))
-            ind_errs.append(min(e16, e24))
-        med_ind = float(np.median(ind_errs))
-        p90_ind = float(np.percentile(ind_errs, 90))
-        if not (p90_ind <= 2.8 and med_ind <= 1.2 and p90_ind <= 0.50 * p90_cur):
-            continue
 
         # 3) Splice self-healed plateau cleanly at the first beat >= ps_ms (bridging any arbitrary Freeze/Warp!)
         first_pt = float(parsed_notes[p_idx_list[0]]["time_ms"])
@@ -2125,16 +2181,51 @@ def _recover_corrupted_plateaus(
             if not bridged:
                 continue
 
-        after = [dict(s) for s in segs if s["start_ms"] > pe_ms - 80.0]
-        # Re-map downstream `start_m` cleanly onto the recovered clock without shifting their measured `start_ms`
+        after_orig_idxs = [si for si, s in enumerate(segs) if s["start_ms"] > pe_ms - 80.0]
+        after = [dict(segs[si]) for si in after_orig_idxs]
+        exit_bridge: List[Dict[str, Any]] = []
+        # Prefer preserving downstream barline-aligned `start_m` via a short exit bridge (zero shift
+        # to downstream measure numbers & barline SLAM!), falling back to `dm_shift_a` only on large warps.
         if after:
+            last_pt = float(parsed_notes[p_idx_list[-1]]["time_ms"])
+            m_last_pt = m_start_new + (last_pt - t_start_new) / mpm_ind
             m_after_0 = m_start_new + (after[0]["start_ms"] - t_start_new) / mpm_ind
-            m_after_q = max(m_start_new + 0.25, round(m_after_0 * 4.0) / 4.0)
-            dm_shift_a = m_after_q - after[0]["start_m"]
-            for s_a in after:
-                s_a["start_m"] = round(s_a["start_m"] + dm_shift_a, 4)
+            exit_bridged = False
+            if abs(m_after_0 - after[0]["start_m"]) <= 0.45:
+                t_pred_a0 = t_start_new + (after[0]["start_m"] - m_start_new) * mpm_ind
+                if abs(t_pred_a0 - after[0]["start_ms"]) <= 1.5:
+                    exit_bridged = True
+                else:
+                    for dm_eb in (0.25, 0.5, 1.0):
+                        m_eb = after[0]["start_m"] - dm_eb
+                        if m_eb >= max(m_start_new + 0.25, m_last_pt + 0.05):
+                            t_eb = t_start_new + (m_eb - m_start_new) * mpm_ind
+                            dt_eb = after[0]["start_ms"] - t_eb
+                            if dt_eb > 40.0:
+                                b_eb = round((dm_eb * 240000.0) / dt_eb, 2)
+                                if 15.0 <= b_eb <= 420.0:
+                                    exit_bridge = [{"start_ms": t_eb, "start_m": round(m_eb, 4), "bpm": b_eb}]
+                                    exit_bridged = True
+                                    break
+            if not exit_bridged:
+                m_after_q = max(m_start_new + 0.25, round(m_after_0 * 4.0) / 4.0)
+                dm_shift_a = m_after_q - after[0]["start_m"]
+                for s_a in after:
+                    s_a["start_m"] = round(s_a["start_m"] + dm_shift_a, 4)
 
-        segs = before + bridge_segs + [{"start_ms": t_start_new, "start_m": m_start_new, "bpm": b_ind}] + after
+        new_mid = [{"start_ms": t_start_new, "start_m": m_start_new, "bpm": b_ind}] + exit_bridge
+        new_after_start = len(before) + len(bridge_segs) + len(new_mid)
+        old_after_start = after_orig_idxs[0] if after_orig_idxs else len(segs)
+        new_locked: set = set()
+        for lk_i in locked:
+            if lk_i < len(before) - 1:
+                new_locked.add(lk_i)
+            elif lk_i >= old_after_start:
+                new_locked.add(lk_i + (new_after_start - old_after_start))
+        new_locked.add(len(before) + len(bridge_segs))
+        locked = new_locked
+
+        segs = before + bridge_segs + new_mid + after
         for ni in p_idx_list:
             drift[ni] = 0.0
         modified = True
@@ -3949,6 +4040,7 @@ def extract_chart_from_video(
 
         # Surgical In-Game Horizontal Barline Hybrid Tracker (runs only on SOFLAN videos;
         # automatically falls back to Run 5 note-velocity segments when barlines fail the gate or error).
+        bar_spatial_info: Dict[str, Any] = {}
         try:
             bar_tracks, bar_ref_hp, bar_noise_mad = _extract_barlines_fast(
                 lanes_arr,
@@ -3990,6 +4082,7 @@ def extract_chart_from_video(
                 user_base_bpm=base_bpm,
                 S_pw=S_pw,
                 S_pw_idx=S_pw_idx,
+                bar_spatial_out=bar_spatial_info,
             )
         except Exception:
             barline_hybrid_active = False
@@ -4000,7 +4093,14 @@ def extract_chart_from_video(
 
         # Fail-closed Independent Plateau Self-Recovery (guards against arbitrary Freeze/Warp/Blackout cascades)
         soflan_segs, rec_changes, barline_local_drift, barline_locked_segs, rec_mod = _recover_corrupted_plateaus(
-            pre_plateaus, parsed_notes, soflan_segs, barline_local_drift, barline_locked_segs, barline_ops
+            pre_plateaus,
+            parsed_notes,
+            soflan_segs,
+            barline_local_drift,
+            barline_locked_segs,
+            barline_ops,
+            v_open=v_open,
+            base_bpm_ref=eff_bpm,
         )
         if rec_mod:
             detected_bpm_changes = rec_changes
@@ -4487,22 +4587,203 @@ def extract_chart_from_video(
                                 cm["raw_p"] = round(rem_sp, 5)
                                 cm["q_pos"] = best_q_sp
                                 cm["subdiv"] = int(best_d_sp)
+                                cm["spatial_locked"] = True
+
+                # Step 4b: Pure Barline-Anchored Multi-Hop Spatial Pose-Graph SLAM (Huber IRLS)
+                # Inside steep multi-step ramps (e.g. 20-step +5 BPM ramps where the entire ramp's time phase
+                # drifted by 20..70ms so even 1-hop neighbors snapped to wrong 1/16 slots), solve each
+                # co-visible connected component anchored PURELY to physical in-game barlines (0.1ms precision!).
+                if barline_hybrid_active and "clean" in bar_spatial_info:
+                    slam_refined_cnt = 0
+                    try:
+                        clean_b_sp = bar_spatial_info["clean"]
+                        m_bar_abs_sp = bar_spatial_info["m_bar_abs"]
+                        fr_bars_sp: Dict[int, List[Tuple[float, float]]] = {}
+                        for kb, btr in enumerate(clean_b_sp):
+                            mk_b = float(m_bar_abs_sp[kb])
+                            for fr_b, yb_b in btr.get("obs", ()):
+                                fr_bars_sp.setdefault(fr_b, []).append((mk_b, yb_b))
+
+                        ch_obs_sp: List[Dict[int, float]] = []
+                        for cm in chord_meta:
+                            f_vals_c: Dict[int, List[float]] = {}
+                            for j_m in cm["grp"]:
+                                dy_jm = dy_rel_sp.get(parsed_notes[j_m]["role"], 0.0)
+                                for fr_m, y_m in obs_maps[j_m].items():
+                                    f_vals_c.setdefault(fr_m, []).append(y_m - dy_jm)
+                            ch_obs_sp.append({fr_m: float(np.median(vs)) for fr_m, vs in f_vals_c.items()})
+
+                        dy_b_samps: List[float] = []
+                        for ci, cm in enumerate(chord_meta):
+                            if cm["subdiv"] in (4, 8):
+                                mc_0 = cm["m_idx"] + cm["q_pos"]
+                                for fr_c, yc_c in ch_obs_sp[ci].items():
+                                    for mk_b, yb_b in fr_bars_sp.get(fr_c, ()):
+                                        if -1.0 <= (mc_0 - mk_b) <= 1.0:
+                                            dy_b_samps.append((yb_b - yc_c) - (mc_0 - mk_b) * px_per_m_sp)
+
+                        if len(dy_b_samps) >= 15:
+                            dy_b0_sp = float(np.median(dy_b_samps))
+                            # Build rigid pairwise chord edges + barline unary anchors
+                            adj_sp: List[List[int]] = [[] for _ in range(n_cm_sp)]
+                            pair_edges_sp: List[Tuple[int, int, float, float]] = []
+                            for ci in range(n_cm_sp):
+                                oi_c = ch_obs_sp[ci]
+                                if len(oi_c) < 3:
+                                    continue
+                                for cj in range(ci + 1, min(n_cm_sp, ci + 14)):
+                                    oj_c = ch_obs_sp[cj]
+                                    if len(oj_c) < 3:
+                                        continue
+                                    com_c = oi_c.keys() & oj_c.keys()
+                                    if len(com_c) >= 3:
+                                        dys_c = [oi_c[fr_x] - oj_c[fr_x] for fr_x in com_c]
+                                        mdy_c = float(np.median(dys_c))
+                                        if float(np.median(np.abs(np.array(dys_c) - mdy_c))) <= 1.5:
+                                            dm_c = mdy_c / px_per_m_sp
+                                            if abs(dm_c - (chord_meta[cj]["m_abs"] - chord_meta[ci]["m_abs"])) <= 0.12:
+                                                pair_edges_sp.append((ci, cj, dm_c, min(16.0, 2.0 * len(com_c))))
+                                                adj_sp[ci].append(cj)
+                                                adj_sp[cj].append(ci)
+
+                            bar_anc_sp: Dict[int, float] = {}
+                            for ci in range(n_cm_sp):
+                                bc_c: List[float] = []
+                                m_raw_ci = chord_meta[ci]["m_abs"]
+                                for fr_c, yc_c in ch_obs_sp[ci].items():
+                                    for mk_b, yb_b in fr_bars_sp.get(fr_c, ()):
+                                        me_c = mk_b + ((yb_b - yc_c) - dy_b0_sp) / px_per_m_sp
+                                        if abs(me_c - m_raw_ci) <= 0.25:
+                                            bc_c.append(me_c)
+                                if len(bc_c) >= 3:
+                                    mb_c = float(np.median(bc_c))
+                                    if float(np.median(np.abs(np.array(bc_c) - mb_c))) * px_per_m_sp <= 1.5:
+                                        bar_anc_sp[ci] = mb_c
+
+                            # Solve each connected component that has >=2 barline anchors and >=1 high-subdiv chord
+                            visited_sp = [False] * n_cm_sp
+                            for c_start in range(n_cm_sp):
+                                if visited_sp[c_start] or not adj_sp[c_start]:
+                                    continue
+                                comp: List[int] = []
+                                q_bfs = [c_start]
+                                visited_sp[c_start] = True
+                                while q_bfs:
+                                    u_c = q_bfs.pop()
+                                    comp.append(u_c)
+                                    for v_c in adj_sp[u_c]:
+                                        if not visited_sp[v_c]:
+                                            visited_sp[v_c] = True
+                                            q_bfs.append(v_c)
+                                comp_bars = [u_c for u_c in comp if u_c in bar_anc_sp]
+                                if len(comp_bars) < 2:
+                                    continue
+                                if not any(chord_meta[u_c]["subdiv"] in (48, 64, 192) for u_c in comp):
+                                    continue
+                                comp.sort()
+                                loc_map = {u_c: li for li, u_c in enumerate(comp)}
+                                comp_set = set(comp)
+                                nc_loc = len(comp)
+                                loc_edges = [
+                                    (loc_map[ci], loc_map[cj], dm_c, w_c)
+                                    for ci, cj, dm_c, w_c in pair_edges_sp
+                                    if ci in comp_set and cj in comp_set
+                                ]
+                                x_loc = np.array([chord_meta[u_c]["m_abs"] for u_c in comp], dtype=np.float64)
+                                for _it_s in range(6):
+                                    rs_l, cs_l, vs_l = [], [], []
+                                    rhs_l = np.full(nc_loc, 0.0, dtype=np.float64)
+                                    diag_l = np.full(nc_loc, 1e-6, dtype=np.float64)
+                                    rhs_l += 1e-6 * x_loc
+                                    for a_l, b_l, dm_l, w0_l in loc_edges:
+                                        r_l = (x_loc[b_l] - x_loc[a_l]) - dm_l
+                                        w_l = w0_l if abs(r_l) <= 0.002 else (w0_l * 0.002 / abs(r_l))
+                                        diag_l[a_l] += w_l
+                                        diag_l[b_l] += w_l
+                                        rs_l.extend([a_l, b_l])
+                                        cs_l.extend([b_l, a_l])
+                                        vs_l.extend([-w_l, -w_l])
+                                        rhs_l[a_l] -= w_l * dm_l
+                                        rhs_l[b_l] += w_l * dm_l
+                                    for u_b in comp_bars:
+                                        a_b = loc_map[u_b]
+                                        m_b_tgt = bar_anc_sp[u_b]
+                                        r_b = x_loc[a_b] - m_b_tgt
+                                        w_b = 20.0 if abs(r_b) <= 0.0025 else (20.0 * 0.0025 / abs(r_b))
+                                        diag_l[a_b] += w_b
+                                        rhs_l[a_b] += w_b * m_b_tgt
+                                    rs_l.extend(range(nc_loc))
+                                    cs_l.extend(range(nc_loc))
+                                    vs_l.extend(diag_l.tolist())
+                                    A_l = sp_sparse.coo_matrix((vs_l, (rs_l, cs_l)), shape=(nc_loc, nc_loc)).tocsc()
+                                    x_loc = sp_spsolve(A_l, rhs_l)
+
+                                # Verify component-wide rigid fit before touching any chord
+                                pair_res_px = [abs((x_loc[b_l] - x_loc[a_l]) - dm_l) * px_per_m_sp for a_l, b_l, dm_l, _ in loc_edges]
+                                bar_res_px = [abs(x_loc[loc_map[u_b]] - bar_anc_sp[u_b]) * px_per_m_sp for u_b in comp_bars]
+                                if (not pair_res_px) or float(np.median(pair_res_px)) > 1.2 or float(np.median(bar_res_px)) > 1.5:
+                                    continue
+
+                                for li, u_c in enumerate(comp):
+                                    cm = chord_meta[u_c]
+                                    s_old = cm["subdiv"]
+                                    if s_old not in (32, 48, 64, 192):
+                                        continue
+                                    if s_old == 192:
+                                        t_cu = cm["t"]
+                                        if (u_c > 0 and (t_cu - chord_meta[u_c - 1]["t"]) <= 35.0) or (
+                                            u_c + 1 < n_cm_sp and (chord_meta[u_c + 1]["t"] - t_cu) <= 35.0
+                                        ):
+                                            continue
+                                    if abs(x_loc[li] - cm["m_abs"]) > 0.25:
+                                        continue
+                                    m_si = int(math.floor(x_loc[li] + 1e-7))
+                                    rem_si = max(0.0, x_loc[li] - m_si)
+                                    best_d_sl, best_q_sl, best_e_sl, best_c_sl = 0, 0.0, 1e9, 0
+                                    for d_cand in std_divs_sp:
+                                        if d_cand >= s_old:
+                                            continue
+                                        k_sl = int(round(rem_si * d_cand))
+                                        q_sl = float(k_sl) / float(d_cand)
+                                        e_sl_ms = abs(rem_si - q_sl) * cm["mpm"]
+                                        if e_sl_ms < best_e_sl - 1e-6:
+                                            best_e_sl = e_sl_ms
+                                            g_sl = math.gcd(abs(k_sl), d_cand)
+                                            rd_sl = d_cand // g_sl if g_sl > 0 else d_cand
+                                            best_d_sl = 4 if rd_sl in (1, 2) else (12 if rd_sl in (3, 6) else rd_sl)
+                                            if q_sl >= 1.0 - 1e-7:
+                                                best_c_sl, best_q_sl = 1, 0.0
+                                            else:
+                                                best_c_sl, best_q_sl = 0, round(max(0.0, q_sl), 6)
+                                    e_lim_sl = 1.2 if s_old == 32 else 2.5
+                                    if best_d_sl > 0 and best_e_sl <= e_lim_sl:
+                                        cm["m_idx"] = max(0, m_si + best_c_sl)
+                                        cm["raw_p"] = round(rem_si, 5)
+                                        cm["q_pos"] = best_q_sl
+                                        cm["subdiv"] = int(best_d_sl)
+                                        cm["spatial_locked"] = True
+                                        slam_refined_cnt += 1
+                    except Exception:
+                        pass
+                    if slam_refined_cnt > 0:
+                        barline_ops.append(f"STEP4B_SLAM(chords={slam_refined_cnt})")
 
     for n in parsed_notes:
         n.pop("_obs", None)
 
     # Map refined chord quantization back to each individual note
-    note_q: Dict[int, Tuple[int, float, float, int]] = {}
+    note_q: Dict[int, Tuple[int, float, float, int, bool]] = {}
     for cm in chord_meta:
+        sp_lk = bool(cm.get("spatial_locked", False))
         for j in cm["grp"]:
-            note_q[j] = (cm["m_idx"], cm["raw_p"], cm["q_pos"], cm["subdiv"])
+            note_q[j] = (cm["m_idx"], cm["raw_p"], cm["q_pos"], cm["subdiv"], sp_lk)
 
     subdiv_counts: Dict[str, int] = {}
     role_counts = {"main": 0, "side": 0, "trigger": 0, "long": 0}
     for idx, n in enumerate(parsed_notes):
         n["id"] = idx
         t_corr = t_corrs[idx]
-        m_idx, raw_p, q_pos, subdiv = note_q[idx]
+        m_idx, raw_p, q_pos, subdiv, is_sp_locked = note_q[idx]
 
         dur_ms = max(0.0, n["end_time_ms"] - n["time_ms"])
         if n["kind"] == "long":
@@ -4525,6 +4806,8 @@ def extract_chart_from_video(
                 snapped_t = (q_time_ms + d_cur) if abs(d_cur) >= 12.0 else q_time_ms
                 n["time_ms"] = round(snapped_t, 2)
                 n["end_time_ms"] = round(n["time_ms"] + dur_ms, 2)
+            elif is_sp_locked:
+                n["pos"] = float(q_pos)
             else:
                 n["pos"] = round(float(raw_p), 6)
         else:
