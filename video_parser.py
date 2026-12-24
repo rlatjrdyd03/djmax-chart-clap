@@ -1438,6 +1438,103 @@ def _calibrate_barline_parallax_px(
     return float(best_dy)
 
 
+def _refine_ramp_knots_with_notes(
+    q_ts: List[float],
+    notes: List[Dict[str, Any]],
+    b_lo: float,
+    b_hi: float,
+) -> Tuple[List[float], bool]:
+    """
+    Fail-closed note-anchored refinement of quarter-measure (1-beat) ramp knots `q_ts`:
+    XMOD optical flow (`S_r` / `S_pw`) locates each beat knot within ~+-15ms across curved ramps,
+    while actual notes inside the ramp pin each interior beat knot to ~1ms.
+    Only accepts refined knots when every resulting 1-beat BPM stays inside `[b_lo, b_hi]` AND
+    note 1/16|1/24 residuals strictly improve (p90 drops >=2.0ms, median drops >=0.5ms, max does not worsen).
+    """
+    n_q = len(q_ts) - 1
+    if not (2 <= n_q <= 24) or not notes:
+        return q_ts, False
+
+    t_start = float(q_ts[0])
+    t_end = float(q_ts[-1])
+    r_ch_ts: List[float] = []
+    for rn in notes:
+        rt = float(rn["time_ms"])
+        if (t_start - 20.0) <= rt <= (t_end + 20.0):
+            if not r_ch_ts or abs(rt - r_ch_ts[-1]) > 5.0:
+                r_ch_ts.append(rt)
+    if len(r_ch_ts) < 4:
+        return q_ts, False
+
+    def _eval_knots(kts: List[float]) -> Tuple[float, float, float]:
+        es = []
+        for rt in r_ch_ts:
+            kk = 0
+            for j in range(len(kts) - 1):
+                if rt >= kts[j] - 1e-6:
+                    kk = j
+                else:
+                    break
+            dt_iv = max(60.0, kts[kk + 1] - kts[kk])
+            u = (rt - kts[kk]) / dt_iv
+            e16 = abs((u * 4.0) - round(u * 4.0)) * (dt_iv * 0.25)
+            e24 = abs((u * 6.0) - round(u * 6.0)) * (dt_iv / 6.0)
+            es.append(min(e16, e24))
+        arr_e = np.array(es, dtype=np.float64)
+        return float(np.median(arr_e)), float(np.percentile(arr_e, 90)), float(np.max(arr_e))
+
+    med_b, p90_b, max_b = _eval_knots(q_ts)
+    if p90_b < 4.5 or max_b < 6.5:
+        return q_ts, False
+
+    q_cand = list(q_ts)
+    for _it in range(3):
+        q_next = list(q_cand)
+        for kq in range(1, n_q):
+            t_lo_k = q_cand[kq - 1]
+            t_mid_k = q_cand[kq]
+            t_hi_k = q_cand[kq + 1]
+            near_beat = [rt for rt in r_ch_ts if abs(rt - t_mid_k) <= 22.0]
+            if near_beat:
+                q_next[kq] = min(near_beat, key=lambda x: abs(x - t_mid_k))
+                continue
+            ds = []
+            for rt in r_ch_ts:
+                if t_lo_k < rt < t_mid_k:
+                    dt_l = max(60.0, t_mid_k - t_lo_k)
+                    u = (rt - t_lo_k) / dt_l
+                    uq = round(u * 4.0) / 4.0
+                    if uq >= 0.25:
+                        res = rt - (t_lo_k + uq * dt_l)
+                        if abs(res) <= 22.0:
+                            ds.append(res / uq)
+                elif t_mid_k < rt < t_hi_k:
+                    dt_r = max(60.0, t_hi_k - t_mid_k)
+                    u = (rt - t_mid_k) / dt_r
+                    uq = round(u * 4.0) / 4.0
+                    if uq <= 0.75:
+                        res = rt - (t_mid_k + uq * dt_r)
+                        if abs(res) <= 22.0:
+                            ds.append(res / max(0.25, 1.0 - uq))
+            if ds:
+                d_sh = float(np.clip(np.median(ds), -22.0, 22.0))
+                q_next[kq] = q_ts[kq] + float(np.clip((t_mid_k + d_sh) - q_ts[kq], -24.0, 24.0))
+        q_cand = q_next
+
+    for kq in range(1, len(q_cand)):
+        dt_q = q_cand[kq] - q_cand[kq - 1]
+        if dt_q <= 60.0:
+            return q_ts, False
+        bq = 60000.0 / dt_q
+        if not (b_lo <= bq <= b_hi):
+            return q_ts, False
+
+    med_a, p90_a, max_a = _eval_knots(q_cand)
+    if p90_a <= p90_b - 2.0 and med_a <= med_b - 0.5 and max_a <= max_b + 0.5:
+        return q_cand, True
+    return q_ts, False
+
+
 def _apply_surgical_barline_hybrid(
     clean: List[Dict[str, Any]],
     ref_hp: float,
@@ -1654,12 +1751,16 @@ def _apply_surgical_barline_hybrid(
                     n_q_r = max(2, int(round((m_end_r - m_start_r) * 4.0)))
                     q_ms_r = [m_start_r + kq * 0.25 for kq in range(n_q_r)] + [m_end_r]
                     q_ts_r = [t_L_clk] + [_ramp_t(mq) for mq in q_ms_r[1:-1]] + [t_R_tgt]
+                    b_lo_ok = max(25.0, 0.65 * min(B_L, B_R))
+                    b_hi_ok = min(395.0, 1.35 * max(B_L, B_R))
+                    q_ts_r, op1_ref = _refine_ramp_knots_with_notes(q_ts_r, notes, b_lo_ok, b_hi_ok)
+                    curv_thr_r = 1.8 if op1_ref else 3.5
                     r_chunks: List[Tuple[float, float, float]] = []
                     qi = 0
                     while qi < n_q_r:
                         if qi + 2 <= n_q_r:
                             mid_lin = 0.5 * (q_ts_r[qi] + q_ts_r[qi + 2])
-                            if abs(q_ts_r[qi + 1] - mid_lin) > 3.5:
+                            if abs(q_ts_r[qi + 1] - mid_lin) > curv_thr_r:
                                 r_chunks.append((q_ms_r[qi], q_ms_r[qi + 1], q_ts_r[qi + 1]))
                                 r_chunks.append((q_ms_r[qi + 1], q_ms_r[qi + 2], q_ts_r[qi + 2]))
                             else:
@@ -1668,8 +1769,6 @@ def _apply_surgical_barline_hybrid(
                         else:
                             r_chunks.append((q_ms_r[qi], q_ms_r[qi + 1], q_ts_r[qi + 1]))
                             qi += 1
-                    b_lo_ok = max(25.0, 0.65 * min(B_L, B_R))
-                    b_hi_ok = min(395.0, 1.35 * max(B_L, B_R))
                     ramp_sane = True
                     for m_a, m_b, t_b_tgt in r_chunks:
                         dm_h = max(0.125, m_b - m_a)
@@ -3466,13 +3565,22 @@ def extract_chart_from_video(
                                         s_q = s_at_t0 + s_span * (kq / float(n_q_steps))
                                         q_ts_all.append(float(np.interp(s_q, S_r, idx_r) + f_r0) * (1000.0 / fps))
                                     q_ts_all.append(t_end_exact)
+                                    b_prev_r = float(anchor_seg["bpm"])
+                                    b_next_r = 60000.0 / max(1.0, float(new_beat_ms))
+                                    q_ts_all, ramp_refined = _refine_ramp_knots_with_notes(
+                                        q_ts_all,
+                                        parsed_notes,
+                                        max(25.0, 0.65 * min(b_prev_r, b_next_r)),
+                                        min(395.0, 1.35 * max(b_prev_r, b_next_r)),
+                                    )
+                                    curv_thr_r5 = 1.8 if ramp_refined else 3.5
                                     chunk_ms: List[float] = []
                                     step_ts: List[float] = [t_ramp_0]
                                     qi = 0
                                     while qi < n_q_steps:
                                         if qi + 2 <= n_q_steps:
                                             mid_lin = 0.5 * (q_ts_all[qi] + q_ts_all[qi + 2])
-                                            if abs(q_ts_all[qi + 1] - mid_lin) > 3.5:
+                                            if abs(q_ts_all[qi + 1] - mid_lin) > curv_thr_r5:
                                                 chunk_ms.extend([0.25, 0.25])
                                                 step_ts.extend([q_ts_all[qi + 1], q_ts_all[qi + 2]])
                                             else:
@@ -4150,7 +4258,7 @@ def _diagnose_other_notes(
             imageio_ffmpeg.get_ffmpeg_exe(), "-v", "error", "-i", str(video_path),
             "-vn", "-ac", "1", "-ar", "22050", "-f", "f32le", "pipe:1",
         ]
-        raw_aud = subprocess.check_output(cmd, timeout=20)
+        raw_aud = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, timeout=20)
         y = np.frombuffer(raw_aud, dtype=np.float32)
         if y.size >= 1024:
             hp = np.diff(y, prepend=y[0])
