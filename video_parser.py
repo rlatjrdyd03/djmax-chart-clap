@@ -535,10 +535,26 @@ def auto_detect_gear_roi(video_path: Path, mode: str = "4B") -> Dict[str, Any]:
 
             bm, gm, rm = st_m[:, :, :, 0], st_m[:, :, :, 1], st_m[:, :, :, 2]
             is_g_m = (gm > 140.0) & ((gm - rm) > 65.0) & (rm < 105.0)
-            is_r_m = (df_m > 45.0) & (rm > 125.0) & (gm < 115.0) & ((rm - gm) > 65.0) & ((rm - bm) > 20.0)
-            main_m = (vp_m > 55.0) & (~is_g_m) & (~is_r_m)
+            is_r_px = (df_m > 45.0) & (rm > 125.0) & (gm < 115.0) & ((rm - gm) > 65.0) & ((rm - bm) > 20.0)
+            # Distinguish true 8B 3-lane continuous trigger bars from 4B/5B/6B red main-note skins:
+            # an 8B trigger bar spans >72% of its half-gear AND crosses BOTH 6B inter-lane gaps continuously!
+            trig_l = (
+                (is_r_px[:, :, 6:114].mean(axis=2) > 0.72)
+                & (is_r_px[:, :, 38:42].mean(axis=2) > 0.50)
+                & (is_r_px[:, :, 78:82].mean(axis=2) > 0.50)
+            )
+            trig_r = (
+                (is_r_px[:, :, 126:234].mean(axis=2) > 0.72)
+                & (is_r_px[:, :, 158:162].mean(axis=2) > 0.50)
+                & (is_r_px[:, :, 198:202].mean(axis=2) > 0.50)
+            )
+            # Only mask red pixels belonging to actual continuous trigger bars so red main notes still count for 4B/5B/6B!
+            is_r_bar = np.zeros_like(is_r_px, dtype=bool)
+            is_r_bar[:, :, :120] = trig_l[:, :, None] & is_r_px[:, :, :120]
+            is_r_bar[:, :, 120:] = trig_r[:, :, None] & is_r_px[:, :, 120:]
+            main_m = (vp_m > 55.0) & (~is_g_m) & (~is_r_bar)
 
-            vp_clean = np.where((~is_g_m) & (~is_r_m), vp_m, 0.0)
+            vp_clean = np.where((~is_g_m) & (~is_r_bar), vp_m, 0.0)
             dx_note = np.abs(vp_clean[:, :, 2:] - vp_clean[:, :, :-2]) > 40.0
             hx = np.zeros(tw, dtype=np.float64)
             hx[1:-1] = dx_note.mean(axis=(0, 1))
@@ -565,10 +581,8 @@ def auto_detect_gear_roi(video_path: Path, mode: str = "4B") -> Dict[str, Any]:
 
             best_N = max(m_scores, key=lambda k_n: m_scores[k_n])
             if best_N == 6:
-                red_l = is_r_m[:, :, :120].mean(axis=2) > 0.45
-                red_r = is_r_m[:, :, 120:].mean(axis=2) > 0.45
-                trig_rows = int((red_l | red_r).sum())
-                trig_frames = int((red_l.any(axis=1) | red_r.any(axis=1)).sum())
+                trig_rows = int((trig_l | trig_r).sum())
+                trig_frames = int((trig_l.any(axis=1) | trig_r.any(axis=1)).sum())
                 detected_mode = "8B" if (trig_frames >= 2 or trig_rows >= 6) else "6B"
             else:
                 detected_mode = f"{best_N}B"
