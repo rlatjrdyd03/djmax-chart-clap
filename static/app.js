@@ -629,9 +629,9 @@
     let i = 0;
     while (i < state.notes.length && (state.notes[i].time_ms + lat) < songMs - 2.0) i++;
     state.nextNoteIdx = i;
-    const effOffset = state.hasSourceMedia ? state.offsetMs : 600;
-    const beatMs = 60000 / Math.max(1, state.baseBpm);
-    state.nextMetroIdx = Math.max(0, Math.ceil((songMs - effOffset - lat - 2.0) / beatMs));
+    const segs = buildTimingSegments();
+    const curBeatFloat = msToMeasurePos(songMs - lat - 2.0, segs).measureFloat * 4.0;
+    state.nextMetroIdx = Math.max(0, Math.ceil(curBeatFloat));
   }
 
   function applyClapSyncMs(val, persist = true) {
@@ -702,10 +702,10 @@
     }
 
     if (state.metronome) {
-      const effOffset = state.hasSourceMedia ? state.offsetMs : 600;
-      const beatMs = 60000 / Math.max(1, state.baseBpm);
-      while (true) {
-        const btMs = effOffset + state.nextMetroIdx * beatMs;
+      const segsMetro = buildTimingSegments();
+      let guard = 0;
+      while (guard++ < 64) {
+        const btMs = measurePosToMs(state.nextMetroIdx * 0.25, segsMetro);
         if (btMs > horizonSongMs) break;
         const deltaSongMs = (btMs + lat) - curSongMs;
         const fireCtxTime = nowCtx + (deltaSongMs / 1000) / state.playbackRate;
@@ -919,6 +919,10 @@
 
     // Draw SOFLAN (BPM change) horizontal lines & BPM badges on the chart gear
     if (state.showSoflan && state.bpmChanges && state.bpmChanges.length > 0) {
+      const hasRightHud = (W - (curX + 18)) >= 104;
+      const hudClearY = hasRightHud
+        ? (state.colorMode === "subdivision" ? 298 : (state.colorMode === "subdivision_simple" ? 222 : 84))
+        : 0;
       ctx.font = "600 10px Consolas, monospace";
       for (const bc of state.bpmChanges) {
         if (bc.is_bridge) continue;
@@ -935,7 +939,8 @@
 
         const bpmTxt = Number.isInteger(bc.bpm) ? `BPM ${bc.bpm}` : `BPM ${Number(bc.bpm).toFixed(1)}`;
         const tw = ctx.measureText(bpmTxt).width + 10;
-        const bx = (curX + 8 + tw <= W - 4) ? (curX + 6) : (gx0 + 4);
+        const canPlaceRight = (curX + 8 + tw <= W - 4) && !(hasRightHud && by <= hudClearY);
+        const bx = canPlaceRight ? (curX + 6) : Math.max(gx0 + 4, curX - tw - 4);
         ctx.fillStyle = "#0e1712";
         ctx.fillRect(bx, by - 9, tw, 16);
         ctx.strokeStyle = "#2ec26b";
@@ -1611,7 +1616,20 @@
     });
     el.bpmChangeList.querySelectorAll("[data-soflan-del]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        state.bpmChanges.splice(Number(btn.dataset.soflanDel), 1);
+        const delIdx = Number(btn.dataset.soflanDel);
+        const delItem = state.bpmChanges[delIdx];
+        state.bpmChanges.splice(delIdx, 1);
+        // Clean up any immediately preceding internal phase bridge attached to the deleted SOFLAN
+        if (delItem && delIdx > 0) {
+          const prev = state.bpmChanges[delIdx - 1];
+          if (prev && prev.is_bridge && Math.abs((delItem.measure || 0) - (prev.measure || 0)) <= 2.05) {
+            state.bpmChanges.splice(delIdx - 1, 1);
+          }
+        }
+        // If no user-visible SOFLAN changes remain, clear any orphaned hidden bridges too
+        if (!state.bpmChanges.some((b) => !b.is_bridge)) {
+          state.bpmChanges = [];
+        }
         renderSoflanList();
         recomputeAllNoteTimings(true);
         schedulePlanePreviewRefresh();
@@ -2244,6 +2262,9 @@
       if (data.item.plane_color_mode && el.selColorMode) {
         state.colorMode = data.item.plane_color_mode;
         el.selColorMode.value = data.item.plane_color_mode;
+      }
+      if (data.item.clap_offset_ms != null && Number.isFinite(Number(data.item.clap_offset_ms))) {
+        applyClapSyncMs(Number(data.item.clap_offset_ms), false);
       }
 
       if (data.source_media_url) {

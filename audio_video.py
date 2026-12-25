@@ -147,6 +147,7 @@ def _prepare_clap_events(
     custom_sample: Optional[np.ndarray] = None,
     sr: int = SAMPLE_RATE,
     clap_offset_ms: float = 0.0,
+    bpm_changes: Optional[List[Dict[str, Any]]] = None,
 ) -> List[Tuple[int, np.ndarray, float, float]]:
     """
     Build a sorted list of (start_sample_idx, mono_sample_arr, gain_l, gain_r) hit events.
@@ -193,15 +194,18 @@ def _prepare_clap_events(
             events.append((idx, main_snd, chord_boost, chord_boost))
 
     if metronome_guide and base_bpm > 1.0 and duration_sec > 0.0:
-        beat_sec = 60.0 / float(base_bpm)
-        t_cur = max(0.0, (float(offset_ms) + shift_ms) / 1000.0)
+        segs_m = _build_timing_segments(float(base_bpm), float(offset_ms), bpm_changes)
+        dur_ms = float(duration_sec) * 1000.0
+        max_beats = int(dur_ms / 15.0) + 1024
         beat_idx = 0
-        while t_cur < duration_sec:
-            idx = int(round(t_cur * sr))
-            snd = metro_hi if (beat_idx % 4 == 0) else metro_lo
-            if idx >= 0:
+        while beat_idx < max_beats:
+            t_beat_ms = _measure_pos_to_ms(beat_idx * 0.25, segs_m) + shift_ms
+            if t_beat_ms >= dur_ms:
+                break
+            if t_beat_ms >= 0.0:
+                idx = int(round((t_beat_ms / 1000.0) * sr))
+                snd = metro_hi if (beat_idx % 4 == 0) else metro_lo
                 events.append((idx, snd, 1.0, 1.0))
-            t_cur += beat_sec
             beat_idx += 1
 
     events.sort(key=lambda e: e[0])
@@ -258,6 +262,7 @@ def synthesize_clap_track(
     custom_sample: Optional[np.ndarray] = None,
     sr: int = SAMPLE_RATE,
     clap_offset_ms: float = 0.0,
+    bpm_changes: Optional[List[Dict[str, Any]]] = None,
 ) -> np.ndarray:
     """
     Synthesize a stereo float32 clap track (shape [N, 2]) at 48,000 Hz with 0.02ms sample accuracy.
@@ -276,6 +281,7 @@ def synthesize_clap_track(
         custom_sample=custom_sample,
         sr=sr,
         clap_offset_ms=clap_offset_ms,
+        bpm_changes=bpm_changes,
     )
     _render_clap_events_into_chunk(stereo, 0, events, gain=1.0)
     return stereo
@@ -485,6 +491,7 @@ def _stream_mix_media_to_wav(
     clap_offset_ms: float = 0.0,
     sr: int = SAMPLE_RATE,
     media_info: Optional[Dict[str, Any]] = None,
+    bpm_changes: Optional[List[Dict[str, Any]]] = None,
 ) -> float:
     """
     O(1)-memory streaming audio mixer: decodes source media audio in 4-second chunks from FFmpeg,
@@ -510,6 +517,7 @@ def _stream_mix_media_to_wav(
         custom_sample=custom_sample,
         sr=sr,
         clap_offset_ms=clap_offset_ms,
+        bpm_changes=bpm_changes,
     )
 
     chunk_frames = sr * 4  # 4s = 192,000 stereo float32 frames (~1.5 MB)
@@ -637,6 +645,7 @@ def export_overlay_video(
     clap_gain: float = 1.15,
     custom_sample: Optional[np.ndarray] = None,
     clap_offset_ms: float = 0.0,
+    bpm_changes: Optional[List[Dict[str, Any]]] = None,
 ) -> Path:
     """
     Mode 1: Overlay sample-accurate clap sounds onto an existing gameplay video
@@ -661,6 +670,7 @@ def export_overlay_video(
             custom_sample=custom_sample,
             clap_offset_ms=clap_offset_ms,
             media_info=info,
+            bpm_changes=bpm_changes,
         )
         ffmpeg = get_ffmpeg()
         # Pad audio infinitely with silence (-af apad) so -shortest always terminates on the exact
@@ -864,7 +874,13 @@ def draw_analysis_chart_panel(
 
     # Optional green SOFLAN (BPM change) horizontal lines & badges
     if show_soflan and bpm_changes:
+        has_right_hud = (gx1 + 18 + 108) <= width
+        hud_clear_y = (
+            336 if color_mode == "subdivision" else (262 if color_mode == "subdivision_simple" else 124)
+        ) if has_right_hud else 0
         for ch in bpm_changes:
+            if ch.get("is_bridge"):
+                continue
             bm = float(ch.get("measure", 0.0))
             bbpm = float(ch.get("bpm", base_bpm))
             bt = 0.0 if is_xmod else _measure_pos_to_ms(bm, segs)
@@ -874,9 +890,13 @@ def draw_analysis_chart_panel(
             cv2.line(panel, (gx0 - 4, by), (gx1 + 4, by), (107, 194, 46), 2)
             bpm_lbl = f"BPM {int(round(bbpm))}" if abs(bbpm - round(bbpm)) < 1e-3 else f"BPM {bbpm:.1f}"
             (tw, _th), _ = cv2.getTextSize(bpm_lbl, cv2.FONT_HERSHEY_SIMPLEX, 0.36, 1)
-            bx = (gx1 + 6) if (gx1 + 16 + tw <= width - 4) else (gx0 + 4)
-            cv2.rectangle(panel, (bx, by - 9), (bx + tw + 8, by + 7), (18, 23, 14), -1)
-            cv2.rectangle(panel, (bx, by - 9), (bx + tw + 8, by + 7), (107, 194, 46), 1)
+            badge_w = tw + 8
+            if (gx1 + 8 + badge_w <= width - 4) and not (has_right_hud and by <= hud_clear_y):
+                bx = gx1 + 6
+            else:
+                bx = max(gx0 + 4, gx1 - badge_w - 4)
+            cv2.rectangle(panel, (bx, by - 9), (bx + badge_w, by + 7), (18, 23, 14), -1)
+            cv2.rectangle(panel, (bx, by - 9), (bx + badge_w, by + 7), (107, 194, 46), 1)
             cv2.putText(panel, bpm_lbl, (bx + 4, by + 3), cv2.FONT_HERSHEY_SIMPLEX, 0.36, (150, 230, 94), 1, cv2.LINE_AA)
 
     # Judgment line
@@ -1013,6 +1033,7 @@ def export_generated_or_sbs_video(
             custom_sample=custom_sample,
             clap_offset_ms=clap_offset_ms,
             media_info=info,
+            bpm_changes=bpm_changes,
         )
         media_dur = max(audio_dur, video_dur)
         dur_sec = max(media_dur, min(max_note_sec, media_dur + 0.5))
@@ -1035,6 +1056,7 @@ def export_generated_or_sbs_video(
             clap_gain=clap_gain,
             custom_sample=custom_sample,
             clap_offset_ms=clap_offset_ms,
+            bpm_changes=bpm_changes,
         )
 
     out_h = 720

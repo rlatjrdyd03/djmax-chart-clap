@@ -621,6 +621,9 @@ def _estimate_bpm_and_offset(
         else:
             iois = np.diff(uniq)
             valid = iois[(iois >= 70.0) & (iois <= 800.0)]
+            if len(valid) < 12:
+                # Fallback for ultra-fast (>420 BPM, 1/8 < 70ms) or ultra-slow (<75 BPM, 1/4 > 800ms) charts
+                valid = iois[(iois >= 28.0) & (iois <= 1200.0)]
             if len(valid) < 5:
                 bpm = 160.0
             else:
@@ -635,9 +638,13 @@ def _estimate_bpm_and_offset(
                     rem16 = np.abs(valid - np.round(valid / q_step) * q_step)
                     rem12 = np.abs(valid - np.round(valid / t_step) * t_step)
                     rem8 = np.abs(valid - np.round(valid / e_step) * e_step)
-                    sc16 = float(np.mean(rem16 < min(10.0, q_step * 0.14)))
-                    sc12 = float(np.mean(rem12 < min(10.0, t_step * 0.12)))
-                    sc8 = float(np.mean(rem8 < min(10.0, e_step * 0.09)))
+                    tol16 = min(10.0, q_step * 0.14)
+                    tol12 = min(10.0, t_step * 0.12)
+                    tol8 = min(10.0, e_step * 0.09)
+                    # Add tiny continuous proximity tie-breaker so clean single-IOI plateaus peak at exact center
+                    sc16 = float(np.mean(rem16 < tol16)) + 0.05 * float(np.mean(np.maximum(0.0, 1.0 - rem16 / tol16)))
+                    sc12 = float(np.mean(rem12 < tol12)) + 0.05 * float(np.mean(np.maximum(0.0, 1.0 - rem12 / tol12)))
+                    sc8 = float(np.mean(rem8 < tol8)) + 0.05 * float(np.mean(np.maximum(0.0, 1.0 - rem8 / tol8)))
                     coarse16.append((sc16, float(cand)))
                     coarse12.append((sc12, float(cand)))
                     coarse8.append((sc8, float(cand)))
@@ -716,13 +723,13 @@ def _estimate_bpm_and_offset(
                 else:
                     bpm = round(best_bpm, 1)
 
-                # High-BPM (>240 BPM, up to 350 BPM) un-halving:
-                # Stage 1..3 searches 80..240 BPM so normal 120..175 BPM songs never wrongly double.
-                # However, genuine 250..340 BPM songs (e.g. Marry me, Nightmare 250..284, Rhapsody 280,
-                # Carrot Carrot 337) get halved to 120..175 BPM, shifting their primary 1/16 grid onto
-                # odd 1/32 ticks — which destructively cancels r4 while constructively boosting r8 (r8 > r4)!
-                if 120.0 <= bpm <= 175.0 and len(uniq) >= 30:
-                    iois_hi = iois[(iois >= 30.0) & (iois <= 800.0)]
+                # High-BPM (>240 BPM, up to 480 BPM) un-halving:
+                # Stage 1..3 searches 80..240 BPM so normal 120..240 BPM songs never wrongly double.
+                # However, genuine 250..480 BPM songs (e.g. Marry me, Nightmare 250..284, Rhapsody 280,
+                # Carrot Carrot 337, or 400+ BPM speedcore) get halved to 120..240 BPM, shifting their
+                # primary 1/16 grid onto odd 1/32 ticks — destructively canceling r4 while boosting r8!
+                if 120.0 <= bpm <= 240.0 and len(uniq) >= 30:
+                    iois_hi = iois[(iois >= 24.0) & (iois <= 800.0)]
                     if len(iois_hi) >= 20:
                         bms_h = 60000.0 / bpm
                         st16 = bms_h / 4.0
@@ -735,16 +742,25 @@ def _estimate_bpm_and_offset(
                         r2_h = float(abs(np.mean(np.exp(1j * (2.0 * a_h)))))
                         r4_h = float(abs(np.mean(np.exp(1j * (4.0 * a_h)))))
                         r8_h = float(abs(np.mean(np.exp(1j * (8.0 * a_h)))))
-                        cond_stream = (f32 >= 0.10 and (f32 / max(0.01, f16)) >= 0.18 and r8_h > r4_h)
-                        cond_jazz = (
-                            r8_h >= 0.68 * r4_h
-                            and r2_h < 0.15
-                            and f16 >= 0.35
-                            and f24 >= 0.12
-                            and f32 >= 0.035
-                            and (f24 + f32) >= 0.20
-                        )
-                        if cond_stream or cond_jazz:
+                        if bpm <= 175.0:
+                            cond_stream = (f32 >= 0.10 and (f32 / max(0.01, f16)) >= 0.18 and r8_h > r4_h)
+                            cond_jazz = (
+                                r8_h >= 0.68 * r4_h
+                                and r2_h < 0.15
+                                and f16 >= 0.35
+                                and f24 >= 0.12
+                                and f32 >= 0.035
+                                and (f24 + f32) >= 0.20
+                            )
+                            do_unhalve = cond_stream or cond_jazz
+                        else:
+                            # Stricter guard for >350..480 BPM so normal 180..240 BPM songs never false-double
+                            do_unhalve = (
+                                f32 >= 0.16
+                                and (f32 / max(0.01, f16)) >= 0.25
+                                and r8_h > r4_h * 1.15
+                            )
+                        if do_unhalve:
                             bpm = round(bpm * 2.0, 2)
                             if abs(bpm - round(bpm)) <= 0.45:
                                 bpm = float(round(bpm))
@@ -1761,7 +1777,7 @@ def _apply_surgical_barline_hybrid(
                     q_ms_r = [m_start_r + kq * 0.25 for kq in range(n_q_r)] + [m_end_r]
                     q_ts_r = [t_L_clk] + [_ramp_t(mq) for mq in q_ms_r[1:-1]] + [t_R_tgt]
                     b_lo_ok = max(25.0, 0.65 * min(B_L, B_R))
-                    b_hi_ok = min(395.0, 1.35 * max(B_L, B_R))
+                    b_hi_ok = min(640.0, 1.35 * max(B_L, B_R))
                     q_ts_r, op1_ref = _refine_ramp_knots_with_notes(q_ts_r, notes, b_lo_ok, b_hi_ok)
                     curv_thr_r = 1.8 if op1_ref else 3.5
                     r_chunks: List[Tuple[float, float, float]] = []
@@ -1855,7 +1871,7 @@ def _apply_surgical_barline_hybrid(
             continue
         b_med_raw = float(np.median(sp["bpms"]))
         b_bar = float(round(b_med_raw)) if abs(b_med_raw - round(b_med_raw)) <= 0.45 else round(b_med_raw, 2)
-        if not (25.0 <= b_bar <= 395.0):
+        if not (15.0 <= b_bar <= 640.0):
             continue
         n_tight_b = sum(1 for bv in sp["bpms"] if abs(bv - b_bar) / max(1.0, b_bar) <= 0.008)
         if n_tight_b < max(2, len(sp["bpms"]) - 1):
@@ -1913,7 +1929,7 @@ def _apply_surgical_barline_hybrid(
                 dt_br = t_s_tgt - t_br
                 if dt_br > 60.0:
                     b_br = round((dm_pb * 240000.0) / dt_br, 2)
-                    if 25.0 <= b_br <= 395.0:
+                    if 15.0 <= b_br <= 640.0:
                         score_pb = abs(b_br - b_ref_mid)
                         if best_pre is None or score_pb < best_pre[0]:
                             best_pre = (score_pb, m_br, t_br, b_br)
@@ -2130,8 +2146,8 @@ def _recover_corrupted_plateaus(
             and p_span_ms >= 1500.0
         ):
             bv_raw = float(base_bpm_ref) * (float(_pv) / float(v_open))
-            bv_lo = max(25, int(math.floor(bv_raw * 0.93)))
-            bv_hi = min(395, int(math.ceil(bv_raw * 1.07)))
+            bv_lo = max(15, int(math.floor(bv_raw * 0.93)))
+            bv_hi = min(640, int(math.ceil(bv_raw * 1.07)))
             vel_best: Optional[Tuple[float, float, float, float]] = None
             for b_int in range(bv_lo, bv_hi + 1):
                 b_c = float(b_int)
@@ -2148,10 +2164,10 @@ def _recover_corrupted_plateaus(
         if best_choice is None:
             b_est, _ = _estimate_bpm_and_offset(p_notes_view, user_bpm=None)
             b_est_q = float(round(b_est)) if abs(b_est - round(b_est)) <= 0.45 else round(float(b_est), 2)
-            if 25.0 <= b_est_q <= 395.0:
-                if 0.46 <= (b_est_q / max(1.0, b_loc_ref)) <= 0.54 and (b_est_q * 2.0 <= 395.0):
+            if 15.0 <= b_est_q <= 640.0:
+                if 0.46 <= (b_est_q / max(1.0, b_loc_ref)) <= 0.54 and (b_est_q * 2.0 <= 640.0):
                     b_est_q *= 2.0
-                elif 1.85 <= (b_est_q / max(1.0, b_loc_ref)) <= 2.15 and (b_est_q * 0.5 >= 25.0):
+                elif 1.85 <= (b_est_q / max(1.0, b_loc_ref)) <= 2.15 and (b_est_q * 0.5 >= 15.0):
                     b_est_q *= 0.5
                 off_c, med_c, p90_c = _eval_cand_bpm(b_est_q)
                 if p90_c <= 2.8 and med_c <= 1.2 and p90_c <= 0.50 * p90_cur:
@@ -2189,7 +2205,7 @@ def _recover_corrupted_plateaus(
                     dt_br = t_start_new - t_br
                     if dt_br > 40.0:
                         b_br = round((dm_br * 240000.0) / dt_br, 2)
-                        if 15.0 <= b_br <= 420.0:
+                        if 15.0 <= b_br <= 680.0:
                             has_n_in = 1 if (dm_br > 0.25 and any((t_br + 10.0) < float(n["time_ms"]) < (t_start_new - 10.0) for n in parsed_notes)) else 0
                             cand_in = (has_n_in, abs(b_br - b_in_mid), dm_br, m_br, t_br, b_br)
                             if best_in is None or cand_in[:2] < best_in[:2]:
@@ -2228,7 +2244,7 @@ def _recover_corrupted_plateaus(
                             dt_eb = after[0]["start_ms"] - t_eb
                             if dt_eb > 40.0:
                                 b_eb = round((dm_eb * 240000.0) / dt_eb, 2)
-                                if 15.0 <= b_eb <= 420.0:
+                                if 15.0 <= b_eb <= 680.0:
                                     sc_out = abs(b_eb - b_out_mid)
                                     if best_out is None or sc_out < best_out[0]:
                                         best_out = (sc_out, m_eb, t_eb, b_eb)
@@ -2951,7 +2967,7 @@ def extract_chart_from_video(
                 # deviates from coarse `v_pw` over a sustained >=0.2s span), track 9-frame median `dy_exact`
                 # so mid-ramp notes project to `y_judge_ds` to ~1ms without touching crisp 1-frame step SOFLANs.
                 is_ramp_pw = np.zeros(T, dtype=bool)
-                ok_dy = (~np.isnan(dy_exact)) & (dy_exact > 0.5) & (dy_exact < 80.0)
+                ok_dy = (~np.isnan(dy_exact)) & (dy_exact > 0.5) & (dy_exact < max(160.0, 4.0 * v_global))
                 if int(ok_dy.sum()) >= 20:
                     idx_all = np.arange(T, dtype=np.float64)
                     v_dy_filled = np.interp(idx_all, idx_all[ok_dy], dy_exact[ok_dy])
@@ -3654,7 +3670,7 @@ def extract_chart_from_video(
             base_notes = [n for n in parsed_notes if richest_p[0] <= n["time_ms"] <= richest_p[1]]
             eff_bpm_dom, _ = _estimate_bpm_and_offset(base_notes or parsed_notes, user_bpm=None)
             raw_open_bpm = eff_bpm_dom * (v_open / max(1.0, richest_p[2]))
-            while raw_open_bpm > 360.0:
+            while raw_open_bpm > 520.0:
                 raw_open_bpm *= 0.5
             # Sanity gate: a sparse opening plateau must not bend base_bpm outside [0.5, 2.0]x dominant plateau
             if len(open_notes) < 20 and (
@@ -3686,7 +3702,7 @@ def extract_chart_from_video(
                     bpm_i = float(round(raw_bpm))
                 else:
                     bpm_i = round(raw_bpm * 2.0) / 2.0
-                bpm_i = max(20.0, min(400.0, bpm_i))
+                bpm_i = max(15.0, min(640.0, bpm_i))
 
                 # Refine `bpm_i` via local phase coherence ONLY on long plateaus (>= 2.5s, >= 12 notes)
                 plat_notes = [n for n in parsed_notes if (ps_ms + 120.0) <= n["time_ms"] <= (pe_ms - 80.0)]
@@ -3936,8 +3952,8 @@ def extract_chart_from_video(
                                     q_ts_all, ramp_refined = _refine_ramp_knots_with_notes(
                                         q_ts_all,
                                         parsed_notes,
-                                        max(25.0, 0.65 * min(b_prev_r, b_next_r)),
-                                        min(395.0, 1.35 * max(b_prev_r, b_next_r)),
+                                        max(15.0, 0.65 * min(b_prev_r, b_next_r)),
+                                        min(640.0, 1.35 * max(b_prev_r, b_next_r)),
                                     )
                                     curv_thr_r5 = 1.8 if ramp_refined else 3.5
                                     chunk_ms: List[float] = []
@@ -3974,7 +3990,7 @@ def extract_chart_from_video(
                                             continue
                                         prec = 2 if (sk == len(chunk_ms) - 1) else 1
                                         bpm_k = float(round((cm * 240000.0) / dt_k, prec))
-                                        bpm_k = max(20.0, min(400.0, bpm_k))
+                                        bpm_k = max(15.0, min(640.0, bpm_k))
                                         thresh = 0.3 if (sk == len(chunk_ms) - 1) else 1.2
                                         if abs(bpm_k - soflan_segs[-1]["bpm"]) >= thresh:
                                             soflan_segs.append({"start_ms": seg_t_acc, "start_m": m_k, "bpm": bpm_k})
@@ -4040,11 +4056,11 @@ def extract_chart_from_video(
                                     if dt_gap >= 250.0:
                                         dm_gap = max(0.25, round((dt_gap / prev_ms_per_m) * 4.0) / 4.0)
                                         bpm_bridge = float(round((dm_gap * 240000.0) / dt_gap, 2))
-                                        if 20.0 <= bpm_bridge <= 400.0:
+                                        if 15.0 <= bpm_bridge <= 640.0:
                                             t_no_bridge = t_gap_0 + (dm_gap * 240000.0) / float(soflan_segs[-1]["bpm"])
                                             if abs(t_no_bridge - t_gap_1) > 2.5 and abs(bpm_bridge - soflan_segs[-1]["bpm"]) >= 0.05:
-                                                soflan_segs.append({"start_ms": t_gap_0, "start_m": m_gap_0, "bpm": bpm_bridge})
-                                                detected_bpm_changes.append({"measure": round(float(m_gap_0), 4), "bpm": bpm_bridge})
+                                                soflan_segs.append({"start_ms": t_gap_0, "start_m": m_gap_0, "bpm": bpm_bridge, "is_bridge": True})
+                                                detected_bpm_changes.append({"measure": round(float(m_gap_0), 4), "bpm": bpm_bridge, "is_bridge": True})
                                             seg_start_m = m_gap_0 + dm_gap
                                             seg_start_t = t_gap_0 + (dm_gap * 240000.0) / float(soflan_segs[-1]["bpm"])
                                 elif q16_shifted and (seg_start_m - 0.25) >= (cur_m_abs + 0.25 - 1e-6):
@@ -4056,9 +4072,9 @@ def extract_chart_from_video(
                                     dt_br = (seg_start_t + dt_shift) - t_br0
                                     if dt_br >= 120.0:
                                         bpm_br = float(round((0.25 * 240000.0) / dt_br, 2))
-                                        if 20.0 <= bpm_br <= 400.0 and abs(bpm_br - soflan_segs[-1]["bpm"]) >= 0.5:
-                                            soflan_segs.append({"start_ms": t_br0, "start_m": m_br0, "bpm": bpm_br})
-                                            detected_bpm_changes.append({"measure": round(float(m_br0), 4), "bpm": bpm_br})
+                                        if 15.0 <= bpm_br <= 640.0 and abs(bpm_br - soflan_segs[-1]["bpm"]) >= 0.5:
+                                            soflan_segs.append({"start_ms": t_br0, "start_m": m_br0, "bpm": bpm_br, "is_bridge": True})
+                                            detected_bpm_changes.append({"measure": round(float(m_br0), 4), "bpm": bpm_br, "is_bridge": True})
                                             seg_start_t = t_br0 + (0.25 * 240000.0) / bpm_br
                                 elif best_e16_snap < med_e16_existing - 1.0:
                                     seg_start_m = best_m_snap
@@ -5262,8 +5278,10 @@ def render_extracted_plane_chart_png(
             dur = float(n.get("duration") or 0.0)
             _draw_note_span(ms, ms + dur, "main", str(n["lane"]), _note_bgr(n), n.get("kind") == "long")
 
-    # Green BPM & SOFLAN markers
-    bpm_marks = [{"measure": 0.0, "bpm": base_bpm}] + list(bpm_changes)
+    # Green BPM & SOFLAN markers (hide internal phase-sync bridges)
+    bpm_marks = [{"measure": 0.0, "bpm": base_bpm}] + [
+        bc for bc in bpm_changes if not bc.get("is_bridge")
+    ]
     for bm in bpm_marks:
         m_val = float(bm.get("measure", 0.0))
         b_val = float(bm.get("bpm", base_bpm))

@@ -514,6 +514,7 @@ async def api_export_video(request: Request) -> JSONResponse:
                 clap_gain=clap_gain,
                 custom_sample=custom_sample,
                 clap_offset_ms=clap_offset_ms,
+                bpm_changes=bpm_changes,
             )
         elif export_type == "side_by_side":
             if src_media is None:
@@ -562,6 +563,7 @@ async def api_export_video(request: Request) -> JSONResponse:
                 offset_ms=offset_ms,
                 custom_sample=custom_sample,
                 clap_offset_ms=clap_offset_ms,
+                bpm_changes=bpm_changes,
             )
             await asyncio.to_thread(
                 write_mixed_wav,
@@ -637,7 +639,7 @@ def _library_summary(data: Dict[str, Any]) -> Dict[str, Any]:
         "total_measures": int(data.get("total_measures", 1)),
         "note_count": int(data.get("note_count", len(data.get("notes") or []))),
         "long_count": int(data.get("long_count", 0)),
-        "soflan_count": len(bpm_changes),
+        "soflan_count": sum(1 for bc in bpm_changes if not bc.get("is_bridge")),
         "has_video": has_video,
         "has_plane": has_plane,
         "plane_color_mode": data.get("plane_color_mode", "djmax"),
