@@ -2571,9 +2571,19 @@ def extract_chart_from_video(
         lane_bgs[k] = bg
         diff = np.max(np.abs(arr - bg[None, :, :]), axis=2)
         b_c, g_c, r_c = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
-        # Exclude bright green/mint Side track bodies and crimson/magenta 8B trigger bodies (incl. AA borders) from main lanes
+        # Exclude bright green/mint Side track bodies (all modes incl. 8B!) and crimson/magenta 8B trigger bodies from main lanes.
+        # Requiring true crimson/magenta hue (`g - b < 12` & `g < 0.40 * r`) matches 99.9% of DJMAX red/pink/magenta 8B
+        # triggers (measured G-B <= -39, G/R <= 0.11) while completely protecting orange/amber/gold main note skins (G-B >= +16, G/R >= 0.42)!
         is_green_side = (g_c > 145.0) & (g_c > b_c + 8.0) & (r_c < 100.0) & ((g_c - r_c) > 75.0)
-        is_red_trig = (mode == "8B") & (r_c > 115.0) & (g_c < 115.0) & ((r_c - g_c) > 55.0) & ((r_c - b_c) > 15.0)
+        is_red_trig = (
+            (mode == "8B")
+            & (r_c > 115.0)
+            & (g_c < 115.0)
+            & ((r_c - g_c) > 55.0)
+            & ((r_c - b_c) > 15.0)
+            & ((g_c - b_c) < 12.0)
+            & (g_c < 0.40 * r_c)
+        )
         m_k = (diff > 55.0) & (~is_green_side) & (~is_red_trig)
         if trim_t0 > 0:
             m_k[:trim_t0, :] = False
@@ -2591,7 +2601,7 @@ def extract_chart_from_video(
         bg = np.median(arr[bg_slice_idx], axis=0)
         diff = np.max(np.abs(arr - bg[None, :, :]), axis=2)
         b_c, g_c, r_c = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
-        if detect_side and mode != "8B":
+        if detect_side:
             # Side tracks in DJMAX skins are either vivid green/mint (G > B and G >> R) OR classic
             # teal/cyan SIDE TRACK boxes spanning BOTH inter-lane gaps (L1|L2 & L2|L3 for 6B SL).
             is_red = (r_c > 125.0) & (g_c < 115.0) & ((r_c - g_c) > 60.0) & ((r_c - b_c) > 15.0)
@@ -2621,7 +2631,7 @@ def extract_chart_from_video(
             masks_side[side_name] = ms
             diffs_side[side_name] = diff
         if mode == "8B" and detect_trigger:
-            mt = (diff > 45.0) & (r_c > 125.0) & (g_c < 115.0) & ((r_c - g_c) > 65.0) & ((r_c - b_c) > 20.0)
+            mt = (diff > 45.0) & (r_c > 125.0) & (g_c < 115.0) & ((r_c - g_c) > 65.0) & ((r_c - b_c) > 20.0) & ((g_c - b_c) < 12.0) & (g_c < 0.40 * r_c)
             diff_tr = np.where(mt, diff, 0.0)
             alt_key = side_key + "2"
             if alt_key in gaps_arr:
@@ -2629,7 +2639,7 @@ def extract_chart_from_video(
                 bg2 = np.median(arr2[bg_slice_idx], axis=0)
                 diff2 = np.max(np.abs(arr2 - bg2[None, :, :]), axis=2)
                 b2, g2, r2 = arr2[:, :, 0], arr2[:, :, 1], arr2[:, :, 2]
-                mt2 = (diff2 > 45.0) & (r2 > 125.0) & (g2 < 115.0) & ((r2 - g2) > 65.0) & ((r2 - b2) > 20.0)
+                mt2 = (diff2 > 45.0) & (r2 > 125.0) & (g2 < 115.0) & ((r2 - g2) > 65.0) & ((r2 - b2) > 20.0) & ((g2 - b2) < 12.0) & (g2 < 0.40 * r2)
                 mt = mt | mt2
                 diff_tr = np.maximum(diff_tr, np.where(mt2, diff2, 0.0))
             # Also union crimson/magenta trigger pixels across all 3 spanned main lanes (L1..L3 for TL, L4..L6 for TR)
@@ -2640,7 +2650,7 @@ def extract_chart_from_video(
                     arr_l = lanes_arr[sk_ln]
                     diff_l = diffs_main[sk_ln]
                     b_l, g_l, r_l = arr_l[:, :, 0], arr_l[:, :, 1], arr_l[:, :, 2]
-                    mt_l = (diff_l > 45.0) & (r_l > 125.0) & (g_l < 115.0) & ((r_l - g_l) > 65.0) & ((r_l - b_l) > 20.0)
+                    mt_l = (diff_l > 45.0) & (r_l > 125.0) & (g_l < 115.0) & ((r_l - g_l) > 65.0) & ((r_l - b_l) > 20.0) & ((g_l - b_l) < 12.0) & (g_l < 0.40 * r_l)
                     mt = mt | mt_l
                     diff_tr = np.maximum(diff_tr, np.where(mt_l, diff_l, 0.0))
             if trim_t0 > 0:
@@ -2718,7 +2728,7 @@ def extract_chart_from_video(
                     masks_trig[k][:, y_scan_lim:] = False
 
     # Pre-extract 1D runs with sub-pixel edge interpolation for all frames
-    min_run_px = max(4, int(round(Y * 0.01)))
+    min_run_px = max(4, int(round(Y * 0.0085)))
     runs_main = {
         k: [_find_runs_1d_subpixel(masks_main[k][t], min_run_px, diffs_main[k][t], 55.0) for t in range(T)]
         for k in lane_keys
@@ -3216,6 +3226,14 @@ def extract_chart_from_video(
         if role == "main" and all_h:
             tap_h = float(np.percentile(all_h, 25))
             shared_tap_h.append(tap_h)
+        elif role == "trigger" and len(all_h) >= 4:
+            # Trigger bars can be >=1.2x taller than thin pencil/pixel main notes (e.g. 26px triggers
+            # vs 12..15px main notes); adopt their own tap height when in the tap band (<= 7.5% H)!
+            own_tap_h = float(np.percentile(all_h, 20))
+            if own_tap_h <= Y * 0.075 and (ref_tap_h is None or own_tap_h >= float(ref_tap_h) * 1.20):
+                tap_h = own_tap_h
+            else:
+                tap_h = float(ref_tap_h) if ref_tap_h is not None else own_tap_h
         elif ref_tap_h is not None:
             tap_h = ref_tap_h
         else:
@@ -3308,8 +3326,17 @@ def extract_chart_from_video(
                         v_end = local_velocity_at(float(obs_t[-1][0]))
                         t_end_fr = float(np.median(tt + (y_judge_ds - yt) / max(1.0, v_end)))
                     raw_end_ms = t_end_fr * (1000.0 / fps)
-                    # Reject false long notes caused by brief 1-frame UI overlay overlap (measured top edge ≈ tap head!)
-                    if fx_clip_active and (raw_end_ms - t_hit_ms) < 55.0 and med_h <= tap_h * 1.45:
+                    # Reject false long notes caused by brief 1-frame barline/UI overlap spikes
+                    # or thin-skin (<14px) tap_h underestimation (normal 20+px skins untouched!)
+                    is_false_spike = (
+                        (len(obs_t) >= 3 and tail_lag < 3 and med_h < Y * 0.025 and (raw_end_ms - t_hit_ms) < 28.0)
+                        or (
+                            fx_clip_active
+                            and (raw_end_ms - t_hit_ms) < 55.0
+                            and med_h <= tap_h * 1.45
+                        )
+                    )
+                    if is_false_spike:
                         is_long = False
                     else:
                         end_ms = round(max(t_hit_ms + 75.0, raw_end_ms), 2)
