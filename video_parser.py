@@ -470,20 +470,22 @@ def auto_detect_gear_roi(video_path: Path, mode: str = "4B") -> Dict[str, Any]:
         sy0, sy_end = int(sh * 0.07), int(sh * 0.68)
 
     # Locate crisp static horizontal judgment bar in median bg across the 54%..80% vertical band.
-    # Wider 19px local baseline + 0.35*row_luma ensures thick bright cyan judgment bars (luma ~220..245)
-    # beat thin dark metallic seams (luma ~85), while -0.85*row_std rejects discrete key buttons (std ~75)!
+    # Using per-pixel max RGB channel (instead of grayscale mean) ensures vivid colored judgment bars
+    # (neon green, cyan, pink, red) score equally with white bars while wider 19px local contrast
+    # + -0.85*row_std rejects both lower white deck borders and discrete key buttons!
     j_lo = int(sh * 0.54)
     j_hi = min(int(sh * 0.80), max(j_lo + 10, sy_end + int(sh * 0.05)))
     sy_judge = min(sy_end, int(sh * 0.78))
     if j_hi > j_lo + 4:
         strip_bg = bg[j_lo:j_hi, sx0 + 4 : max(sx0 + 6, sx1 - 4)].astype(np.float32)
-        row_luma = strip_bg.mean(axis=(1, 2))
-        row_std = strip_bg.mean(axis=2).std(axis=1)
+        row_maxc = strip_bg.max(axis=2)
+        row_val = row_maxc.mean(axis=1)
+        row_std = row_maxc.std(axis=1)
         k_j = max(9, int(round(sh * 19.0 / 540.0)) | 1)
         pad_j = k_j // 2
         kern = np.ones(k_j, dtype=np.float32) / float(k_j)
-        local_avg = np.convolve(np.pad(row_luma, (pad_j, pad_j), mode="edge"), kern, mode="valid")
-        score_j = (row_luma - local_avg) + 0.35 * row_luma - 0.85 * row_std
+        local_avg = np.convolve(np.pad(row_val, (pad_j, pad_j), mode="edge"), kern, mode="valid")
+        score_j = (row_val - local_avg) + 0.35 * row_val - 0.85 * row_std
         pk_i = int(np.argmax(score_j))
         pk_v = float(score_j[pk_i])
         # Twin-border judgment-bar stabilization: DJMAX judgment bars often have bright top+bottom borders
@@ -2589,7 +2591,7 @@ def extract_chart_from_video(
         bg = np.median(arr[bg_slice_idx], axis=0)
         diff = np.max(np.abs(arr - bg[None, :, :]), axis=2)
         b_c, g_c, r_c = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
-        if detect_side:
+        if detect_side and mode != "8B":
             # Side tracks in DJMAX skins are either vivid green/mint (G > B and G >> R) OR classic
             # teal/cyan SIDE TRACK boxes spanning BOTH inter-lane gaps (L1|L2 & L2|L3 for 6B SL).
             is_red = (r_c > 125.0) & (g_c < 115.0) & ((r_c - g_c) > 60.0) & ((r_c - b_c) > 15.0)
