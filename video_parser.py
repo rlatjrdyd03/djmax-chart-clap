@@ -1360,6 +1360,7 @@ def _gate_barlines(
         "clean": clean,
         "p_meas": p_meas,
         "bar_mult": bar_mult,
+        "dom_bar_bpm": float(dom_bar_bpm),
         "ref_hp": ref_hp,
         "snr": snr,
         "ds_iqr": ds_iqr,
@@ -4311,6 +4312,60 @@ def extract_chart_from_video(
         q_measure_px = 180.0
     else:
         eff_bpm, eff_offset = _estimate_bpm_and_offset(parsed_notes, user_bpm=base_bpm)
+        # Constant-BPM physical barline octave verification (auto-BPM mode only):
+        # `_estimate_bpm_and_offset` searches [80..240] with a [100..215] preference, so genuine
+        # ultra-slow (<100 BPM, e.g. Away 78 BPM, The Lost Story 70 BPM) charts can octave-double,
+        # and sparse ultra-fast (>240 BPM) charts can stay halved. When in-game 4/4 horizontal
+        # barlines pass strict periodicity/SNR/zero-FP gates and land squarely on 0.5x (<105 BPM)
+        # or 2.0x (>240 BPM) of `eff_bpm`, lock to the game's true physical BPM octave!
+        if base_bpm is None and len(parsed_notes) >= 20:
+            try:
+                c_bars, c_ref_hp, c_noise_mad = _extract_barlines_fast(
+                    lanes_arr,
+                    diffs_main,
+                    lane_bgs,
+                    gaps_arr,
+                    lane_keys,
+                    bg_slice_idx,
+                    trim_t0,
+                    trim_t1,
+                    y_scan_lim,
+                    y_judge_ds,
+                    fps,
+                    v_nom,
+                )
+                c_ok, c_info = _gate_barlines(
+                    c_bars,
+                    c_ref_hp,
+                    c_noise_mad,
+                    fps,
+                    parsed_notes,
+                    soflan_segs=[{"start_ms": eff_offset, "start_m": 0.0, "bpm": eff_bpm}],
+                )
+                if (
+                    c_ok
+                    and len(c_info.get("clean") or []) >= 12
+                    and float(c_info.get("near_int_frac", 0.0)) >= 0.90
+                    and float(c_info.get("fp_frac", 1.0)) <= 0.02
+                    and float(c_info.get("cov", 0.0)) >= 0.45
+                ):
+                    dom_b = float(c_info.get("dom_bar_bpm", 0.0))
+                    if 40.0 <= dom_b < 105.0 and abs(dom_b / max(1.0, eff_bpm * 0.5) - 1.0) <= 0.015:
+                        half_b = round(eff_bpm * 0.5, 2)
+                        if abs(half_b - round(half_b)) <= 0.05:
+                            half_b = float(round(half_b))
+                        eff_bpm, eff_offset = _estimate_bpm_and_offset(parsed_notes, user_bpm=half_b)
+                        barline_count = len(c_info["clean"])
+                        barline_ops.append(f"CONST_OCTAVE_HALF({half_b * 2.0:.1f}->{eff_bpm:.1f} via bar={dom_b:.2f})")
+                    elif 240.0 < dom_b <= 640.0 and abs(dom_b / max(1.0, eff_bpm * 2.0) - 1.0) <= 0.015:
+                        dbl_b = round(eff_bpm * 2.0, 2)
+                        if abs(dbl_b - round(dbl_b)) <= 0.05:
+                            dbl_b = float(round(dbl_b))
+                        eff_bpm, eff_offset = _estimate_bpm_and_offset(parsed_notes, user_bpm=dbl_b)
+                        barline_count = len(c_info["clean"])
+                        barline_ops.append(f"CONST_OCTAVE_DBL({dbl_b * 0.5:.1f}->{eff_bpm:.1f} via bar={dom_b:.2f})")
+            except Exception:
+                pass
         ms_per_measure = (60000.0 / max(1.0, eff_bpm)) * 4.0
         beat4_ms = ms_per_measure / 4.0
 
