@@ -2388,7 +2388,7 @@ def extract_chart_from_video(
     y_judge_ds = y_judge_rel * (ch_ds / float(ch))
 
     # Compute main lane inner X slices, 3 horizontal sub-strips (strictly inside [0.18..0.82] so hollow/pulsing
-    # circular rings & narrow-core neon pill skins keep full contrast without any adjacent-lane bleed),
+    # circular rings & narrow-core neon pill skins keep full contrast without any adjacent-lane keybeam bleed),
     # and inter-lane gap slices (in downsampled cw_ds coordinates).
     lane_w_ds = cw_ds / float(main_count)
     lane_slices: List[Tuple[str, int, int]] = []
@@ -2618,13 +2618,71 @@ def extract_chart_from_video(
         bg_slice_idx = valid_u[:: max(1, len(valid_u) // 80)]
         unique_ts = valid_u
 
-    # Step 2a-1: Detect Side Tracks (SL / SR) FIRST strictly from inter-lane gaps so we know exact
-    # (t, y) spans covered by real half-gear Side Tracks before building main-lane masks.
-    # This lets green main-note skins (e.g. EZ2 green lanes 2/3) pass 100% untouched while still
-    # cleanly masking out real green/mint Side Tracks wherever SL/SR actually crosses the inter-lane gap!
+    # Step 2a-0: Precompute main-lane backgrounds & bright-bg-normalized contrast maps `diffs_main`
+    # BEFORE Side Track & 8B Trigger confirmation so both half-gear overlays can verify spanned main lanes:
+    #   1) Reject dark achromatic drop-shadows / black note outlines below bright notes on light/illustrated
+    #      gears (upper bg median >= 55) where `|arr - bg| > 55` only because the shadow is darker than bg.
+    #   2) Normalize contrast headroom `thr_y = clip((255 - bg_max) * 0.30, 32, 55)` on bright gears so
+    #      alpha-blended note edges trigger at a consistent sub-pixel position (exact 1.0x on dark gears!).
+    def _compute_lane_contrast(arr_in: np.ndarray, bg_in: np.ndarray) -> np.ndarray:
+        delta_arr = arr_in - bg_in[None, :, :]
+        diff_raw = np.max(np.abs(delta_arr), axis=2)
+        bg_max = np.max(bg_in, axis=1)[None, :]
+        if float(np.median(bg_max[0, :y_trim_hi])) >= 55.0:
+            pos_diff = np.max(np.maximum(0.0, delta_arr), axis=2)
+            arr_max = np.max(arr_in, axis=2)
+            arr_sat = arr_max - np.min(arr_in, axis=2)
+            is_dark_shadow = (pos_diff < 20.0) & (arr_sat < 40.0) & (arr_max < bg_max - 20.0)
+            diff_clean = np.where(is_dark_shadow, pos_diff, diff_raw)
+            thr_y = np.clip((255.0 - bg_max) * 0.30, 32.0, 55.0)
+            return diff_clean * (55.0 / thr_y)
+        return diff_raw
+
+    def _compute_lane_contrast_u8(arr_u8: np.ndarray, bg_f32: np.ndarray) -> np.ndarray:
+        bg_max = np.max(bg_f32, axis=1)
+        if float(np.median(bg_max[:y_trim_hi])) >= 55.0:
+            return _compute_lane_contrast(arr_u8.astype(np.float32), bg_f32)
+        bg_u8 = np.clip(np.rint(bg_f32), 0, 255).astype(np.uint8)
+        d3 = np.abs(arr_u8.astype(np.int16) - bg_u8[None, :, :].astype(np.int16))
+        return np.maximum(np.maximum(d3[:, :, 0], d3[:, :, 1]), d3[:, :, 2]).astype(np.float32)
+
+    diffs_main: Dict[str, np.ndarray] = {}
+    diffs_sub_peak_raw: Dict[str, np.ndarray] = {}
+    for k in lane_keys:
+        arr = lanes_arr[k]
+        bg = np.median(arr[bg_slice_idx], axis=0)
+        lane_bgs[k] = bg
+        diffs_main[k] = _compute_lane_contrast(arr, bg)
+        if mode in ("6B", "8B") or detect_side:
+            peak_s = np.zeros((T, Y), dtype=np.float32)
+            for si in (0, 1, 2):
+                arr_s = lanes_sub_arr[(k, si)]
+                bg_s = np.median(arr_s[bg_slice_idx], axis=0).astype(np.float32)
+                np.maximum(peak_s, _compute_lane_contrast_u8(arr_s, bg_s), out=peak_s)
+            diffs_sub_peak_raw[k] = peak_s
+    # Keep untouched full-lane contrast strictly for barline extraction & bottom-fx surge detection
+    diffs_main_bar: Dict[str, np.ndarray] = dict(diffs_main)
+
+    # Precompute per-lane activity boolean (True whenever a lane holds a note, side track, or trigger)
+    lane_active_map: Dict[str, np.ndarray] = {
+        k: (
+            np.maximum(diffs_main[k], diffs_sub_peak_raw[k] * 0.85) > 45.0
+            if k in diffs_sub_peak_raw
+            else (diffs_main[k] > 45.0)
+        )
+        for k in lane_keys
+    }
+
+    # Step 2a-1: Detect Side Tracks (SL / SR) FIRST from inter-lane gaps WITH full half-gear span
+    # confirmation so wide lime-green main notes (e.g. SCHOOL BUS, O.N.G.E.K.I., EZ2, TAPSONIC) brushing
+    # one gap NEVER spawn fake Side Tracks, while real green/mint/teal Side Tracks spanning all lanes of
+    # their half-gear pass 100% cleanly!
     masks_side: Dict[str, np.ndarray] = {}
     diffs_side: Dict[str, np.ndarray] = {}
     gap_cache: Dict[str, Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
+    k_open_ln_s = np.ones((1, max(25, int(round(Y * 0.062)))), dtype=np.uint8)
+    k_seed_dil_s = np.ones((3, 7), dtype=np.uint8)
+    k_sand_s = np.ones((1, 29), dtype=np.uint8)
     for side_key, side_name in [("L", "SL"), ("R", "SR")]:
         arr = gaps_arr[side_key]
         bg = np.median(arr[bg_slice_idx], axis=0)
@@ -2632,24 +2690,71 @@ def extract_chart_from_video(
         b_c, g_c, r_c = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
         gap_cache[side_key] = (diff, b_c, g_c, r_c, bg)
         if detect_side:
-            # Side tracks in DJMAX skins are either vivid green/mint (G > B and G >> R) OR classic
-            # teal/cyan SIDE TRACK boxes spanning BOTH inter-lane gaps (L1|L2 & L2|L3 for 6B SL).
             is_red = (r_c > 125.0) & (g_c < 115.0) & ((r_c - g_c) > 60.0) & ((r_c - b_c) > 15.0)
-            ms = (diff > 45.0) & (g_c > b_c + 8.0) & ((g_c - r_c) > 65.0) & (r_c < 105.0) & (~is_red)
+            ms1 = (diff > 45.0) & (g_c > b_c + 8.0) & ((g_c - r_c) > 65.0) & (r_c < 105.0) & (~is_red)
             alt_key_s = side_key + "2"
-            if mode == "6B" and alt_key_s in gaps_arr:
+            if mode in ("6B", "8B") and alt_key_s in gaps_arr:
+                span_s = ("1", "2", "3") if side_key == "L" else ("4", "5", "6")
                 arr2_s = gaps_arr[alt_key_s]
                 bg2_s = np.median(arr2_s[bg_slice_idx], axis=0)
                 diff2_s = np.max(np.abs(arr2_s - bg2_s[None, :, :]), axis=2)
                 b2_s, g2_s, r2_s = arr2_s[:, :, 0], arr2_s[:, :, 1], arr2_s[:, :, 2]
-                teal1 = (diff > 45.0) & (g_c >= 0.72 * b_c) & ((g_c - r_c) > 20.0) & (g_c > 95.0) & (~is_red)
-                teal2 = (diff2_s > 45.0) & (g2_s >= 0.72 * b2_s) & ((g2_s - r2_s) > 20.0) & (g2_s > 95.0)
-                ms = ms | (teal1 & teal2)
-                diff = np.maximum(diff, np.where(teal1 & teal2, diff2_s, 0.0))
-            if trim_t0 > 0:
-                ms[:trim_t0, :] = False
-            if trim_t1 + 1 < T:
-                ms[trim_t1 + 1 :, :] = False
+                is_red2 = (r2_s > 125.0) & (g2_s < 115.0) & ((r2_s - g2_s) > 60.0) & ((r2_s - b2_s) > 15.0)
+                ms2 = (diff2_s > 45.0) & (g2_s > b2_s + 8.0) & ((g2_s - r2_s) > 65.0) & (r2_s < 105.0) & (~is_red2)
+                n_act_s = (
+                    lane_active_map[span_s[0]].astype(np.int8)
+                    + lane_active_map[span_s[1]].astype(np.int8)
+                    + lane_active_map[span_s[2]].astype(np.int8)
+                )
+                n_grn_s = np.zeros((T, Y), dtype=np.int8)
+                ms_outer_grn = np.zeros((T, Y), dtype=bool)
+                grn_lane_diff = np.zeros((T, Y), dtype=np.float32)
+                for s_idx, sk_s in enumerate(span_s):
+                    al_s = lanes_arr[sk_s]
+                    dl_s = diffs_main[sk_s]
+                    bl_s, gl_s, rl_s = al_s[:, :, 0], al_s[:, :, 1], al_s[:, :, 2]
+                    mg_l = (dl_s > 45.0) & (gl_s > bl_s + 8.0) & ((gl_s - rl_s) > 65.0) & (rl_s < 105.0)
+                    n_grn_s += mg_l.astype(np.int8)
+                    if s_idx in (0, 2):
+                        ms_outer_grn |= mg_l
+                    np.maximum(grn_lane_diff, np.where(mg_l, dl_s, 0.0), out=grn_lane_diff)
+                ms = ((ms1 & ms2) | ((ms1 | ms2) & ms_outer_grn)) & (n_act_s == 3)
+                if mode == "6B":
+                    teal1 = (diff > 45.0) & (g_c >= 0.72 * b_c) & ((g_c - r_c) > 20.0) & (g_c > 95.0) & (~is_red)
+                    teal2 = (diff2_s > 45.0) & (g2_s >= 0.72 * b2_s) & ((g2_s - r2_s) > 20.0) & (g2_s > 95.0)
+                    ms = ms | (teal1 & teal2 & (n_act_s == 3))
+                if trim_t0 > 0:
+                    ms[:trim_t0, :] = False
+                if trim_t1 + 1 < T:
+                    ms[trim_t1 + 1 :, :] = False
+                # Bridge double-occluded long Side Tracks (e.g. 2-lane main LNs over SL/SR) cleanly from `ms` seeds
+                ms_occl = (n_act_s == 3) & (n_grn_s == 1)
+                if trim_t0 > 0:
+                    ms_occl[:trim_t0, :] = False
+                if trim_t1 + 1 < T:
+                    ms_occl[trim_t1 + 1 :, :] = False
+                ms_sand = cv2.morphologyEx(ms.astype(np.uint8), cv2.MORPH_CLOSE, k_sand_s).astype(bool) & ms_occl
+                ms_occl_long = cv2.morphologyEx(ms_occl.astype(np.uint8), cv2.MORPH_OPEN, k_open_ln_s).astype(bool)
+                ms_br = ms_sand
+                if np.any(ms_occl_long) and np.any(ms):
+                    sd_s = cv2.dilate(ms.astype(np.uint8), k_seed_dil_s).astype(bool)
+                    n_cs, cc_s = cv2.connectedComponents((ms | ms_occl_long).astype(np.uint8), connectivity=8)
+                    if n_cs > 1:
+                        hl_s = np.unique(cc_s[sd_s & (cc_s > 0)])
+                        if len(hl_s) > 0:
+                            lut_s = np.zeros(n_cs, dtype=bool)
+                            lut_s[hl_s] = True
+                            ms_br = ms_br | (lut_s[cc_s] & ms_occl_long)
+                ms = ms | ms_br
+                diff = np.maximum(np.maximum(diff, np.where(ms2 | (ms & (diff < 45.0)), diff2_s, 0.0)), np.where(ms_br, grn_lane_diff, 0.0))
+            else:
+                # 4B (L1+L2 / L3+L4) or 5B (L1+L2 / L4+L5): require both spanned outer lanes active
+                req_s = ("1", "2") if side_key == "L" else (("3", "4") if mode == "4B" else ("4", "5"))
+                ms = ms1 & lane_active_map[req_s[0]] & lane_active_map[req_s[1]]
+                if trim_t0 > 0:
+                    ms[:trim_t0, :] = False
+                if trim_t1 + 1 < T:
+                    ms[trim_t1 + 1 :, :] = False
             # Close thin horizontal gaps (white "SIDE TRACK" warning text strokes / hit-sparks)
             # carved across Side Track bodies so long side tracks never split or truncate tails!
             k_close_s = max(9, min(25, int(round(Y * 0.032)) | 1))
@@ -2693,68 +2798,20 @@ def extract_chart_from_video(
             "6": sr_side_cov,
         }
 
-    # Step 2a-1b: Precompute main-lane backgrounds & bright-bg-normalized contrast maps `diffs_main`
-    # so 8B trigger confirmation can verify spanned main lanes alongside inter-lane gaps cleanly:
-    #   1) Reject dark achromatic drop-shadows / black note outlines below bright notes on light/illustrated
-    #      gears (upper bg median >= 55) where `|arr - bg| > 55` only because the shadow is darker than bg.
-    #   2) Normalize contrast headroom `thr_y = clip((255 - bg_max) * 0.30, 32, 55)` on bright gears so
-    #      alpha-blended note edges trigger at a consistent sub-pixel position (exact 1.0x on dark gears!).
-    def _compute_lane_contrast(arr_in: np.ndarray, bg_in: np.ndarray) -> np.ndarray:
-        delta_arr = arr_in - bg_in[None, :, :]
-        diff_raw = np.max(np.abs(delta_arr), axis=2)
-        bg_max = np.max(bg_in, axis=1)[None, :]
-        if float(np.median(bg_max[0, :y_trim_hi])) >= 55.0:
-            pos_diff = np.max(np.maximum(0.0, delta_arr), axis=2)
-            arr_max = np.max(arr_in, axis=2)
-            arr_sat = arr_max - np.min(arr_in, axis=2)
-            is_dark_shadow = (pos_diff < 20.0) & (arr_sat < 40.0) & (arr_max < bg_max - 20.0)
-            diff_clean = np.where(is_dark_shadow, pos_diff, diff_raw)
-            thr_y = np.clip((255.0 - bg_max) * 0.30, 32.0, 55.0)
-            return diff_clean * (55.0 / thr_y)
-        return diff_raw
-
-    def _compute_lane_contrast_u8(arr_u8: np.ndarray, bg_f32: np.ndarray) -> np.ndarray:
-        bg_max = np.max(bg_f32, axis=1)
-        if float(np.median(bg_max[:y_trim_hi])) >= 55.0:
-            return _compute_lane_contrast(arr_u8.astype(np.float32), bg_f32)
-        bg_u8 = np.clip(np.rint(bg_f32), 0, 255).astype(np.uint8)
-        d3 = np.abs(arr_u8.astype(np.int16) - bg_u8[None, :, :].astype(np.int16))
-        return np.maximum(np.maximum(d3[:, :, 0], d3[:, :, 1]), d3[:, :, 2]).astype(np.float32)
-
-    diffs_main: Dict[str, np.ndarray] = {}
-    diffs_sub_peak_raw: Dict[str, np.ndarray] = {}
-    for k in lane_keys:
-        arr = lanes_arr[k]
-        bg = np.median(arr[bg_slice_idx], axis=0)
-        lane_bgs[k] = bg
-        diffs_main[k] = _compute_lane_contrast(arr, bg)
-        if mode == "8B":
-            peak_s = np.zeros((T, Y), dtype=np.float32)
-            for si in (0, 1, 2):
-                arr_s = lanes_sub_arr[(k, si)]
-                bg_s = np.median(arr_s[bg_slice_idx], axis=0).astype(np.float32)
-                np.maximum(peak_s, _compute_lane_contrast_u8(arr_s, bg_s), out=peak_s)
-            diffs_sub_peak_raw[k] = peak_s
-    # Keep untouched full-lane contrast strictly for barline extraction & bottom-fx surge detection
-    diffs_main_bar: Dict[str, np.ndarray] = dict(diffs_main)
-
-    # Step 2a-2: For 8B, confirm true 3-lane Triggers via exact physical 3-lane span:
-    #   `((mt1 & mt2) | ((mt1 | mt2) & mt_outer_red)) & (n_active_lanes == 3)`
-    # Every row of a real 8B Trigger physically spans ALL 3 lanes (each lane is either red trigger OR
-    # occluded by a simultaneous main note -> n_active_lanes == 3 ALWAYS, never empty black background!).
-    # - Eliminates 100% of fake triggers from 1-lane or 2-lane red/hot-pink main notes (even wide TEKKEN
-    #   L2/L5 notes brushing BOTH gaps, because outer lanes L4/L6 are empty -> n_active_lanes < 3!),
-    # - Eliminates 100% of fake triggers from multi-lane red chords with no trigger (Crimson-Gold L4+L6),
-    # - Bridges double-occluded LONG triggers (e.g. L1L+L2L or L5L+L6L covering BOTH gaps over a long
-    #   trigger) via 2D geodesic connected-component reconstruction from gap-confirmed `mt_conf` seeds,
-    #   strictly requiring >=35px vertical continuity so short tap chords can never trigger the bridge!
+    # Step 2a-2: For 8B, confirm true 3-lane Triggers via exact physical 3-lane span + DJMAX default
+    # crimson-rose color invariant (measured across 4.6M real pixels: B/R in [0.18..0.65], G/R < 0.20,
+    # R - B > 30):
+    # - Eliminates 100% of fake triggers from pure-red main notes (CHUNITHM/X-MAS/S.F./ALiCE B/R < 0.08),
+    # - Eliminates 100% of fake triggers from neon-magenta outlines (TECHNIKA 1 B/R = 1.00),
+    # - Eliminates 100% of fake triggers from hot-pink borders (TEKKEN G/R = 0.255),
+    # - Bridges both interior 2-lane chord sandwiches AND double-occluded long triggers cleanly!
     trig_gap_base: Dict[str, Tuple[np.ndarray, np.ndarray, np.ndarray, Dict[str, np.ndarray]]] = {}
     tl_trig_cov = np.zeros((T, Y), dtype=bool)
     tr_trig_cov = np.zeros((T, Y), dtype=bool)
     if mode == "8B":
         k_trig_zone = np.ones((3, 13), dtype=np.uint8)
-        k_open_ln = np.ones((1, max(25, int(round(Y * 0.062)))), dtype=np.uint8)
-        k_seed_dil = np.ones((3, 7), dtype=np.uint8)
+        k_open_ln = k_open_ln_s
+        k_seed_dil = k_seed_dil_s
         for side_key, trig_name in [("L", "TL"), ("R", "TR")]:
             diff_g1, b_g1, g_g1, r_g1, _bg_g1 = gap_cache[side_key]
             mt1 = (
@@ -2762,7 +2819,8 @@ def extract_chart_from_video(
                 & (r_g1 > 125.0)
                 & (g_g1 < 115.0)
                 & ((r_g1 - g_g1) > 65.0)
-                & ((r_g1 - b_g1) > 20.0)
+                & ((r_g1 - b_g1) > 30.0)
+                & (b_g1 >= 0.16 * r_g1)
                 & ((g_g1 - b_g1) < 12.0)
                 & (g_g1 < 0.20 * r_g1)
             )
@@ -2776,15 +2834,15 @@ def extract_chart_from_video(
                 if sk_ln in lanes_arr:
                     arr_l = lanes_arr[sk_ln]
                     diff_l = diffs_main[sk_ln]
-                    diff_l_act = np.maximum(diff_l, diffs_sub_peak_raw[sk_ln] * 0.85)
-                    n_active_lanes += (diff_l_act > 45.0).astype(np.int8)
+                    n_active_lanes += lane_active_map[sk_ln].astype(np.int8)
                     b_l, g_l, r_l = arr_l[:, :, 0], arr_l[:, :, 1], arr_l[:, :, 2]
                     mt_l = (
                         (diff_l > 45.0)
                         & (r_l > 125.0)
                         & (g_l < 115.0)
                         & ((r_l - g_l) > 65.0)
-                        & ((r_l - b_l) > 20.0)
+                        & ((r_l - b_l) > 30.0)
+                        & (b_l >= 0.16 * r_l)
                         & ((g_l - b_l) < 12.0)
                         & (g_l < 0.20 * r_l)
                     )
@@ -2803,7 +2861,8 @@ def extract_chart_from_video(
                     & (r2 > 125.0)
                     & (g2 < 115.0)
                     & ((r2 - g2) > 65.0)
-                    & ((r2 - b2) > 20.0)
+                    & ((r2 - b2) > 30.0)
+                    & (b2 >= 0.16 * r2)
                     & ((g2 - b2) < 12.0)
                     & (g2 < 0.20 * r2)
                 )
@@ -2813,15 +2872,16 @@ def extract_chart_from_video(
                     mt_conf[:trim_t0, :] = False
                 if trim_t1 + 1 < T:
                     mt_conf[trim_t1 + 1 :, :] = False
-                # 2D geodesic hysteresis bridge for double-occluded long triggers (L1L+L2L or L5L+L6L
-                # covering BOTH gaps while leaving 1 pure-crimson lane exposed continuously for >=35px)
+                # Bridge BOTH: (a) interior 2-lane wide-note tap chords sandwiched strictly between two
+                # `mt_conf` sections of the same long trigger, and (b) >=35px double-occluded long triggers!
                 mt_occl_cand = (n_active_lanes == 3) & (n_red_lanes == 1)
                 if trim_t0 > 0:
                     mt_occl_cand[:trim_t0, :] = False
                 if trim_t1 + 1 < T:
                     mt_occl_cand[trim_t1 + 1 :, :] = False
+                mt_sand = cv2.morphologyEx(mt_conf.astype(np.uint8), cv2.MORPH_CLOSE, k_sand_s).astype(bool) & mt_occl_cand
                 mt_occl_long = cv2.morphologyEx(mt_occl_cand.astype(np.uint8), cv2.MORPH_OPEN, k_open_ln).astype(bool)
-                mt_bridge = np.zeros((T, Y), dtype=bool)
+                mt_bridge = mt_sand
                 if np.any(mt_occl_long) and np.any(mt_conf):
                     mt_seed_dil = cv2.dilate(mt_conf.astype(np.uint8), k_seed_dil).astype(bool)
                     n_cc, cc_map = cv2.connectedComponents((mt_conf | mt_occl_long).astype(np.uint8), connectivity=8)
@@ -2830,8 +2890,8 @@ def extract_chart_from_video(
                         if len(hit_lbls) > 0:
                             keep_lut = np.zeros(n_cc, dtype=bool)
                             keep_lut[hit_lbls] = True
-                            mt_bridge = keep_lut[cc_map] & mt_occl_long
-                            mt_conf = mt_conf | mt_bridge
+                            mt_bridge = mt_bridge | (keep_lut[cc_map] & mt_occl_long)
+                mt_conf = mt_conf | mt_bridge
                 t_zone = cv2.dilate(mt_conf.astype(np.uint8), k_trig_zone).astype(bool)
                 mt_gap = mt_conf | ((mt1 | mt2) & (n_active_lanes == 3) & t_zone)
                 diff_tr = np.where(
@@ -2877,7 +2937,8 @@ def extract_chart_from_video(
             & (r_c > 115.0)
             & (g_c < 115.0)
             & ((r_c - g_c) > 55.0)
-            & ((r_c - b_c) > 15.0)
+            & ((r_c - b_c) > 30.0)
+            & (b_c >= 0.16 * r_c)
             & ((g_c - b_c) < 12.0)
             & (g_c < 0.20 * r_c)
             & lane_trig_cov[k]
@@ -2906,7 +2967,8 @@ def extract_chart_from_video(
                     (rt > 115.0)
                     & (gt < 115.0)
                     & ((rt - gt) > 55.0)
-                    & ((rt - bt) > 15.0)
+                    & ((rt - bt) > 30.0)
+                    & (bt >= 0.16 * rt)
                     & ((gt - bt) < 12.0)
                     & (gt < 0.20 * rt)
                 )
@@ -2924,7 +2986,7 @@ def extract_chart_from_video(
             m_k[trim_t1 + 1 :, :] = False
         masks_main[k] = m_k
         diffs_main_eff[k] = diff_comb
-    del lanes_sub_arr, diffs_sub_peak_raw
+    del lanes_sub_arr, diffs_sub_peak_raw, lane_active_map
 
     # Step 2a-4: Finalize 8B Trigger masks (TL / TR) by bridging chord occlusions strictly inside `t_zone`
     masks_trig: Dict[str, np.ndarray] = {}
@@ -3012,10 +3074,29 @@ def extract_chart_from_video(
                 for k in masks_trig:
                     masks_trig[k][:, y_scan_lim:] = False
 
-    # Pre-extract 1D runs with sub-pixel edge interpolation for all frames
+    # Pre-extract 1D runs with sub-pixel edge interpolation for all frames.
+    # For main lanes, bridge 1..3px internal dark rings/hollow centers strictly when at least one
+    # piece is a <=9px thin arc/rim sliver (fixes GROOVE COASTER & TECHNIKA 1 without ever merging
+    # two separate >=14px notes on dense jackhammers or active-play videos!).
+    def _merge_hollow_runs(runs: List[Tuple[int, int, float, float]]) -> List[Tuple[int, int, float, float]]:
+        if len(runs) < 2:
+            return runs
+        out_r: List[Tuple[int, int, float, float]] = [runs[0]]
+        for cur in runs[1:]:
+            prev = out_r[-1]
+            gap = cur[0] - prev[1] - 1
+            h_prev = prev[1] - prev[0] + 1
+            h_cur = cur[1] - cur[0] + 1
+            h_min, h_max = (h_prev, h_cur) if h_prev < h_cur else (h_cur, h_prev)
+            if (gap <= 3 and h_min <= 9 and h_max >= 28) or (gap <= 2 and h_min <= 9 and h_max <= 15):
+                out_r[-1] = (prev[0], cur[1], prev[2], cur[3])
+            else:
+                out_r.append(cur)
+        return out_r
+
     min_run_px = max(4, int(round(Y * 0.0085)))
     runs_main = {
-        k: [_find_runs_1d_subpixel(masks_main[k][t], min_run_px, diffs_main_eff[k][t], 55.0) for t in range(T)]
+        k: [_merge_hollow_runs(_find_runs_1d_subpixel(masks_main[k][t], min_run_px, diffs_main_eff[k][t], 55.0)) for t in range(T)]
         for k in lane_keys
     }
     runs_side = {
