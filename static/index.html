@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>채보 박자·클랩 분석기</title>
-  <link rel="stylesheet" href="/static/style.css?v=19" />
+  <link rel="stylesheet" href="/static/style.css?v=20" />
 </head>
 <body>
   <!-- Single Clean Top Bar -->
@@ -27,7 +27,7 @@
       <input type="file" id="inputChartImage" accept="image/png,image/jpeg,image/webp,image/bmp,.json,application/json" hidden />
 
       <button type="button" class="btn" id="btnOpenLibrary" title="저장해 둔 채보 보관함 열기 (재추출 없이 즉시 불러오기)">보관함 <span id="lblLibCount" class="lib-count-badge" hidden>0</span></button>
-      <button type="button" class="btn" id="btnOpenGuide" title="플레이 영상 녹화 팁 및 채보 캡처 주의사항 보기">사용법</button>
+      <button type="button" class="btn" id="btnOpenGuide" title="플레이 영상 녹화·권장 스킨 팁 및 채보 캡처 주의사항 보기">사용법</button>
     </div>
 
     <div class="topbar-group">
@@ -386,14 +386,21 @@
           <li>필요하면 <strong>[영상 분석 &amp; 검수]</strong> 탭에서 키 모드나 기어 테두리·구간을 수정한 뒤 <strong>[채보·클랩 추출]</strong>로 다시 추출할 수 있습니다.</li>
         </ol>
 
-        <h4>2. 권장 녹화 환경 (0.1~0.5ms 최고 정밀도 기준)</h4>
+        <h4>2. 권장 녹화 환경 &amp; 스킨 가이드 (0.1~0.5ms 최고 정밀도 기준)</h4>
         <ul>
-          <li><strong>녹화 도구</strong>: <strong>OBS Studio (게임 캡처)</strong> 권장 <em>(디스플레이 캡처·Windows 녹화도 지원)</em></li>
-          <li><strong>해상도 · 프레임</strong>: <strong><code>1920×1080 (FHD)</code> 이상 · <code>60fps</code></strong> 권장 <em>(720p·30fps·창모드·21:9/32:9·16:10도 자동 지원)</em></li>
-          <li><strong>인게임 배속</strong>: <strong><code>4.0 ~ 6.5</code> (평소 플레이 배속)</strong> 권장 <em>(3.0 저배속도 동작하지만, 4.0 이상이 가장 정확)</em></li>
-          <li><strong>화면 · 스킨</strong>: <strong>BGA 어둡게(또는 끄기)</strong>, 과도한 키빔·히트 이펙트·높은 반투명 기어는 피할수록 정확도 상승</li>
-          <li><strong>녹화 구간</strong>: 앞뒤 로딩·결과 화면은 자동 트리밍되며, <strong>첫 노트 전 1~2초 여유</strong>를 두고 녹화하면 최적입니다.</li>
+          <li><strong>녹화 도구 · 해상도</strong>: <strong>OBS Studio (게임 캡처)</strong> · <strong><code>1920×1080 (FHD)</code> 이상 · <code>60fps</code></strong> 권장 <em>(720p·30fps·창모드·21:9/32:9·16:10도 자동 지원)</em></li>
+          <li><strong>인게임 배속 · 구간</strong>: <strong><code>4.0 ~ 6.5</code> (평소 플레이 배속)</strong> 권장 · 앞뒤 로비/로딩/결과창은 자동 제외되며 <strong>첫 노트 전 1~2초 여유</strong>가 있으면 최적</li>
         </ul>
+
+        <div class="tip-box">
+          <strong>권장 기어 · 노트 스킨 안내 (필수 제한 아님 · 대부분 자동 호환)</strong>
+          <ul>
+            <li><strong>사이드(<code>SL</code>/<code>SR</code>) · 8B 트리거(<code>TL</code>/<code>TR</code>) 색상</strong>: <strong>디맥 기본 색상 유지 권장</strong> <em>(기본색 유지 시 붉은·초록 노트 스킨과도 오탐 없이 정확 분리 · 임의 색상 변경 시 미인식/오탐 가능)</em></li>
+            <li><strong>기어 스킨</strong>: <strong>어두운 레인 배경 기어</strong> 권장 <em>(<code>Arcaea</code>, <code>PIECE OF LIBERTY</code>, <code>AUROЯA</code>, <code>Blue Archive</code>, <code>DJ CLASS</code>, <code>TRILOGY</code>, <code>CLASSIC</code> 등 / 밝은 일러스트 기어도 자동 대응, 단 높은 반투명 기어 + 밝은 BGA 조합은 비권장)</em></li>
+            <li><strong>노트 스킨</strong>: 사각·원형·중공·컬러 노트 등 주요 인기 스킨 광범위 자동 지원 <em>(<code>Arcaea</code>, <code>glory day</code>, <code>CLASSIC</code>, <code>Blue Archive</code>, <code>EZ2ON (CIRCLE)</code>, <code>GROOVE COASTER</code>, <code>SUMMER</code>, <code>EXTENSION 3/4/5</code> 등)</em></li>
+            <li><strong>노트 효과 · BGA</strong>: <strong>BGA 어둡게(또는 끄기)</strong>, 심플한 이펙트 권장 <em>(<code>PIXEL ART</code>, <code>VALENTINE</code>, <code>LIVE</code>, <code>CAT</code>처럼 판정선 위로 캐릭터·<code>"MAX!!"</code> 문구가 크게 팝업되는 효과와 과도한 키빔은 최소화할수록 정확)</em></li>
+          </ul>
+        </div>
 
         <div class="warn-box">
           <strong>3. 평면 채보 PNG 캡처 시 주의 — 반드시 스크롤을 맨 위로!</strong>

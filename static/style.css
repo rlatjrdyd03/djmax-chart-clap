@@ -1050,10 +1050,10 @@ input[type="checkbox"] {
 
 .modal-box {
   width: 100%;
-  max-width: 560px;
-  max-height: 85vh;
+  max-width: 600px;
+  max-height: 86vh;
   background: var(--bg-panel);
-  border: 1px solid var(--border-hi);
+  border: 1px solid var(--border-strong);
   border-radius: 3px;
   display: flex;
   flex-direction: column;
@@ -1065,7 +1065,7 @@ input[type="checkbox"] {
   align-items: center;
   justify-content: space-between;
   padding: 10px 14px;
-  background: var(--bg-panel-2);
+  background: var(--bg-header);
   border-bottom: 1px solid var(--border);
   font-weight: 600;
   font-size: 13px;
@@ -1102,9 +1102,42 @@ input[type="checkbox"] {
   border: 1px solid var(--border);
   padding: 1px 4px;
   border-radius: 2px;
-  font-family: var(--mono);
+  font-family: var(--font-mono);
   font-size: 11px;
   color: var(--text);
+}
+
+.tip-box {
+  background: #141c20;
+  border: 1px solid #2b4a56;
+  border-left: 3px solid #48b8d0;
+  padding: 9px 12px;
+  margin: 8px 0 12px;
+  border-radius: 2px;
+  color: #cfe0e8;
+}
+
+.tip-box > strong {
+  display: block;
+  color: #7cd8eb;
+  margin-bottom: 5px;
+}
+
+.tip-box ul {
+  margin: 0;
+  padding-left: 16px;
+}
+
+.tip-box li {
+  margin-bottom: 4px;
+}
+
+.tip-box li:last-child {
+  margin-bottom: 0;
+}
+
+.tip-box li strong {
+  color: #e6eff4;
 }
 
 .warn-box {
