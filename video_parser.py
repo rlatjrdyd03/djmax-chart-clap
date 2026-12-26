@@ -534,7 +534,14 @@ def auto_detect_gear_roi(video_path: Path, mode: str = "4B") -> Dict[str, Any]:
             vp_m = np.max(np.clip(del_m, 0.0, 255.0), axis=3)
 
             bm, gm, rm = st_m[:, :, :, 0], st_m[:, :, :, 1], st_m[:, :, :, 2]
-            is_g_m = (gm > 140.0) & ((gm - rm) > 65.0) & (rm < 105.0)
+            is_g_px = (gm > 140.0) & ((gm - rm) > 65.0) & (rm < 105.0)
+            # Only mask green pixels belonging to half-gear-spanning Side Tracks (>72% half-width)
+            # so green main-note skins (e.g. EZ2 green center lanes) still count for 4B/5B/6B mode detection!
+            side_l_m = is_g_px[:, :, 6:114].mean(axis=2) > 0.72
+            side_r_m = is_g_px[:, :, 126:234].mean(axis=2) > 0.72
+            is_g_m = np.zeros_like(is_g_px, dtype=bool)
+            is_g_m[:, :, :120] = side_l_m[:, :, None] & is_g_px[:, :, :120]
+            is_g_m[:, :, 120:] = side_r_m[:, :, None] & is_g_px[:, :, 120:]
             is_r_px = (df_m > 45.0) & (rm > 125.0) & (gm < 115.0) & ((rm - gm) > 65.0) & ((rm - bm) > 20.0)
             # Distinguish true 8B 3-lane continuous trigger bars from 4B/5B/6B red main-note skins:
             # an 8B trigger bar spans >72% of its half-gear AND crosses BOTH 6B inter-lane gaps continuously!
@@ -2577,44 +2584,19 @@ def extract_chart_from_video(
         bg_slice_idx = valid_u[:: max(1, len(valid_u) // 80)]
         unique_ts = valid_u
 
-    masks_main: Dict[str, np.ndarray] = {}
-    diffs_main: Dict[str, np.ndarray] = {}
-    for k in lane_keys:
-        arr = lanes_arr[k]
-        bg = np.median(arr[bg_slice_idx], axis=0)
-        lane_bgs[k] = bg
-        diff = np.max(np.abs(arr - bg[None, :, :]), axis=2)
-        b_c, g_c, r_c = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
-        # Exclude bright green/mint Side track bodies (all modes incl. 8B!) and crimson/magenta 8B trigger bodies from main lanes.
-        # Requiring true crimson/magenta hue (`g - b < 12` & `g < 0.40 * r`) matches 99.9% of DJMAX red/pink/magenta 8B
-        # triggers (measured G-B <= -39, G/R <= 0.11) while completely protecting orange/amber/gold main note skins (G-B >= +16, G/R >= 0.42)!
-        is_green_side = (g_c > 145.0) & (g_c > b_c + 8.0) & (r_c < 100.0) & ((g_c - r_c) > 75.0)
-        is_red_trig = (
-            (mode == "8B")
-            & (r_c > 115.0)
-            & (g_c < 115.0)
-            & ((r_c - g_c) > 55.0)
-            & ((r_c - b_c) > 15.0)
-            & ((g_c - b_c) < 12.0)
-            & (g_c < 0.40 * r_c)
-        )
-        m_k = (diff > 55.0) & (~is_green_side) & (~is_red_trig)
-        if trim_t0 > 0:
-            m_k[:trim_t0, :] = False
-        if trim_t1 + 1 < T:
-            m_k[trim_t1 + 1 :, :] = False
-        masks_main[k] = m_k
-        diffs_main[k] = diff
-
+    # Step 2a-1: Detect Side Tracks (SL / SR) FIRST strictly from inter-lane gaps so we know exact
+    # (t, y) spans covered by real half-gear Side Tracks before building main-lane masks.
+    # This lets green main-note skins (e.g. EZ2 green lanes 2/3) pass 100% untouched while still
+    # cleanly masking out real green/mint Side Tracks wherever SL/SR actually crosses the inter-lane gap!
     masks_side: Dict[str, np.ndarray] = {}
     diffs_side: Dict[str, np.ndarray] = {}
-    masks_trig: Dict[str, np.ndarray] = {}
-    diffs_trig: Dict[str, np.ndarray] = {}
-    for side_key, side_name, trig_name in [("L", "SL", "TL"), ("R", "SR", "TR")]:
+    gap_cache: Dict[str, Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
+    for side_key, side_name in [("L", "SL"), ("R", "SR")]:
         arr = gaps_arr[side_key]
         bg = np.median(arr[bg_slice_idx], axis=0)
         diff = np.max(np.abs(arr - bg[None, :, :]), axis=2)
         b_c, g_c, r_c = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
+        gap_cache[side_key] = (diff, b_c, g_c, r_c, bg)
         if detect_side:
             # Side tracks in DJMAX skins are either vivid green/mint (G > B and G >> R) OR classic
             # teal/cyan SIDE TRACK boxes spanning BOTH inter-lane gaps (L1|L2 & L2|L3 for 6B SL).
@@ -2644,7 +2626,95 @@ def extract_chart_from_video(
             ).astype(bool)
             masks_side[side_name] = ms
             diffs_side[side_name] = diff
-        if mode == "8B" and detect_trigger:
+
+    # Vertically dilated (+-4px) half-gear side coverage for gating `is_green_side` on main lanes
+    k_side_dil = np.ones((1, 9), dtype=np.uint8)
+    sl_side_cov = (
+        cv2.dilate(masks_side["SL"].astype(np.uint8), k_side_dil).astype(bool)
+        if ("SL" in masks_side)
+        else np.zeros((T, Y), dtype=bool)
+    )
+    sr_side_cov = (
+        cv2.dilate(masks_side["SR"].astype(np.uint8), k_side_dil).astype(bool)
+        if ("SR" in masks_side)
+        else np.zeros((T, Y), dtype=bool)
+    )
+    if mode == "4B":
+        lane_side_cov = {"1": sl_side_cov, "2": sl_side_cov, "3": sr_side_cov, "4": sr_side_cov}
+    elif mode == "5B":
+        lane_side_cov = {
+            "1": sl_side_cov,
+            "2": sl_side_cov,
+            "3": (sl_side_cov | sr_side_cov),
+            "4": sr_side_cov,
+            "5": sr_side_cov,
+        }
+    else:
+        lane_side_cov = {
+            "1": sl_side_cov,
+            "2": sl_side_cov,
+            "3": sl_side_cov,
+            "4": sr_side_cov,
+            "5": sr_side_cov,
+            "6": sr_side_cov,
+        }
+
+    # Step 2a-2: Main-lane masks with bright-illustrated-background invariance:
+    #   1) Reject dark achromatic drop-shadows / black note outlines below bright notes on light/illustrated
+    #      gears (bg > 55) where `|arr - bg| > 55` only because the shadow is darker than the bright bg.
+    #   2) Normalize contrast headroom `thr_y = clip((255 - bg_max) * 0.30, 32, 55)` so alpha-blended
+    #      note edges trigger at a consistent sub-pixel position across dark hair AND bright skin
+    #      (bit-for-bit identical 1.0x scaling on all standard dark gears where bg_max <= 71!).
+    masks_main: Dict[str, np.ndarray] = {}
+    diffs_main: Dict[str, np.ndarray] = {}
+    for k in lane_keys:
+        arr = lanes_arr[k]
+        bg = np.median(arr[bg_slice_idx], axis=0)
+        lane_bgs[k] = bg
+        delta_arr = arr - bg[None, :, :]
+        diff_raw = np.max(np.abs(delta_arr), axis=2)
+        bg_max = np.max(bg, axis=1)[None, :]
+        # Only activate dark-shadow suppression & alpha-headroom normalization when the UPPER playfield
+        # background itself is bright/illustrated (median >= 55). Dark gears with bright bottom hit-glows
+        # (e.g. active-play PURE 100% / keybeams) stay at exact 1.0x unscaled `diff_raw`!
+        if float(np.median(bg_max[0, :y_trim_hi])) >= 55.0:
+            pos_diff = np.max(np.maximum(0.0, delta_arr), axis=2)
+            arr_max = np.max(arr, axis=2)
+            arr_sat = arr_max - np.min(arr, axis=2)
+            is_dark_shadow = (pos_diff < 20.0) & (arr_sat < 40.0) & (arr_max < bg_max - 20.0)
+            diff_clean = np.where(is_dark_shadow, pos_diff, diff_raw)
+            thr_y = np.clip((255.0 - bg_max) * 0.30, 32.0, 55.0)
+            diff = diff_clean * (55.0 / thr_y)
+        else:
+            diff = diff_raw
+        b_c, g_c, r_c = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
+        # Exclude bright green/mint Side track bodies ONLY where the inter-lane gap confirms an active
+        # Side Track on this half of the gear (protects green main-note skins!), and exclude crimson/magenta
+        # 8B trigger bodies (hue-guarded to protect orange/amber/gold main note skins!).
+        is_green_side = (g_c > 145.0) & (g_c > b_c + 8.0) & (r_c < 100.0) & ((g_c - r_c) > 75.0) & lane_side_cov[k]
+        is_red_trig = (
+            (mode == "8B")
+            & (r_c > 115.0)
+            & (g_c < 115.0)
+            & ((r_c - g_c) > 55.0)
+            & ((r_c - b_c) > 15.0)
+            & ((g_c - b_c) < 12.0)
+            & (g_c < 0.40 * r_c)
+        )
+        m_k = (diff > 55.0) & (~is_green_side) & (~is_red_trig)
+        if trim_t0 > 0:
+            m_k[:trim_t0, :] = False
+        if trim_t1 + 1 < T:
+            m_k[trim_t1 + 1 :, :] = False
+        masks_main[k] = m_k
+        diffs_main[k] = diff
+
+    # Step 2a-3: 8B Trigger masks (TL / TR) unioning inter-lane gaps + spanned main lanes
+    masks_trig: Dict[str, np.ndarray] = {}
+    diffs_trig: Dict[str, np.ndarray] = {}
+    if mode == "8B" and detect_trigger:
+        for side_key, trig_name in [("L", "TL"), ("R", "TR")]:
+            diff, b_c, g_c, r_c, _bg_g = gap_cache[side_key]
             mt = (diff > 45.0) & (r_c > 125.0) & (g_c < 115.0) & ((r_c - g_c) > 65.0) & ((r_c - b_c) > 20.0) & ((g_c - b_c) < 12.0) & (g_c < 0.40 * r_c)
             diff_tr = np.where(mt, diff, 0.0)
             alt_key = side_key + "2"
@@ -3119,11 +3189,18 @@ def extract_chart_from_video(
         active: List[Dict[str, Any]] = []
         finished: List[Dict[str, Any]] = []
         prev_u = int(unique_ts[0])
-        # Notes clip/disappear right at the judgment line (or above active-play hit-effect zone y_scan_lim)
-        y_bot_clip = min(float(y_scan_lim - 4), float(y_judge_ds) - 3.0)
+        # Leave clear margin above thick white/gold/metallic judgment bars (often 5..12px tall)
+        # so held long-note bodies ALWAYS cross y_head_lim cleanly before clipping against the bar!
+        y_bot_clip = min(float(y_scan_lim - 4), float(y_judge_ds) - max(10.0, Y * 0.020))
         # Side-track hit-sparks rise ~14% of gear height above y_judge, clipping yb while held;
-        # freeze obs_bot once a track's head enters the hit-spark zone so held sparks never drag t_hit late!
-        y_head_lim = min(y_bot_clip, float(Y) * 0.85) if role == "side" else y_bot_clip
+        # freeze obs_bot once a track's head enters the hit-spark or judgment-bar margin so held
+        # long notes NEVER append stationary clipped yb frames that drag t_hit late or kill 3s+ LNs!
+        y_head_lim = (
+            min(y_bot_clip, float(Y) * 0.85)
+            if role == "side"
+            else min(y_bot_clip, float(y_judge_ds) - max(12.0, Y * 0.025))
+        )
+        full_span_yb_floor = y_head_lim - max(16.0, Y * 0.04)
 
         for u_idx, t_val in enumerate(unique_ts):
             t = int(t_val)
@@ -3156,7 +3233,7 @@ def extract_chart_from_video(
                         continue
                     if (not tr["head_done"]) and tr["last_yb"] < y_head_lim - 2.0 and yb_f < y_head_lim:
                         err = abs(yb_f - pred_yb)
-                    elif tr["last_yt"] <= 6 and (tr["head_done"] or tr["last_yb"] >= y_head_lim - 6.0 or pred_yb >= y_head_lim - 4.0) and yb_f >= y_head_lim - 12.0:
+                    elif tr["last_yt"] <= 6 and (tr["head_done"] or tr["last_yb"] >= y_head_lim - 6.0 or pred_yb >= y_head_lim - 4.0) and yb_f >= full_span_yb_floor:
                         # Long note spanning top-to-judgment-line (including head-crossing & post-dup tail entry!)
                         tail_lim = max(14.0, 2.5 * (v_tape if use_scroll_tape else v_global)) if is_full_span else max(14.0, 2.5 * pred_shift)
                         err = 0.0 if yt <= tail_lim else 1e9
@@ -3169,6 +3246,18 @@ def extract_chart_from_video(
                 if best_j >= 0:
                     yt, yb, yt_f, yb_f = runs[best_j]
                     used[best_j] = True
+                    # Physical guard: if a long note's bottom edge stops advancing near the lower highway
+                    # (e.g. thick decorative judgment frame or lower cover), freeze obs_bot immediately!
+                    if (
+                        (not tr["head_done"])
+                        and yt <= 6
+                        and tr["last_yb"] >= y_head_lim - Y * 0.12
+                        and pred_shift >= 4.0
+                        and (yb_f - tr["last_yb"]) <= max(2.0, 0.20 * pred_shift)
+                    ):
+                        tr["head_done"] = True
+                        if len(tr["obs_bot"]) >= 2 and abs(tr["obs_bot"][-1][1] - yb_f) <= 2.5:
+                            tr["obs_bot"].pop()
                     if yb_f >= y_head_lim:
                         tr["head_done"] = True
                     if (not tr["head_done"]) and (6 < yb_f < y_head_lim):
