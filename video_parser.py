@@ -2691,7 +2691,7 @@ def extract_chart_from_video(
         gap_cache[side_key] = (diff, b_c, g_c, r_c, bg)
         if detect_side:
             is_red = (r_c > 125.0) & (g_c < 115.0) & ((r_c - g_c) > 60.0) & ((r_c - b_c) > 15.0)
-            ms1 = (diff > 45.0) & (g_c > b_c + 8.0) & ((g_c - r_c) > 65.0) & (r_c < 105.0) & (~is_red)
+            ms1 = (diff > 45.0) & (g_c > b_c + 8.0) & (b_c >= 0.42 * g_c) & ((g_c - r_c) > 65.0) & (r_c < 105.0) & (~is_red)
             alt_key_s = side_key + "2"
             if mode in ("6B", "8B") and alt_key_s in gaps_arr:
                 span_s = ("1", "2", "3") if side_key == "L" else ("4", "5", "6")
@@ -2700,7 +2700,7 @@ def extract_chart_from_video(
                 diff2_s = np.max(np.abs(arr2_s - bg2_s[None, :, :]), axis=2)
                 b2_s, g2_s, r2_s = arr2_s[:, :, 0], arr2_s[:, :, 1], arr2_s[:, :, 2]
                 is_red2 = (r2_s > 125.0) & (g2_s < 115.0) & ((r2_s - g2_s) > 60.0) & ((r2_s - b2_s) > 15.0)
-                ms2 = (diff2_s > 45.0) & (g2_s > b2_s + 8.0) & ((g2_s - r2_s) > 65.0) & (r2_s < 105.0) & (~is_red2)
+                ms2 = (diff2_s > 45.0) & (g2_s > b2_s + 8.0) & (b2_s >= 0.42 * g2_s) & ((g2_s - r2_s) > 65.0) & (r2_s < 105.0) & (~is_red2)
                 n_act_s = (
                     lane_active_map[span_s[0]].astype(np.int8)
                     + lane_active_map[span_s[1]].astype(np.int8)
@@ -2713,7 +2713,7 @@ def extract_chart_from_video(
                     al_s = lanes_arr[sk_s]
                     dl_s = diffs_main[sk_s]
                     bl_s, gl_s, rl_s = al_s[:, :, 0], al_s[:, :, 1], al_s[:, :, 2]
-                    mg_l = (dl_s > 45.0) & (gl_s > bl_s + 8.0) & ((gl_s - rl_s) > 65.0) & (rl_s < 105.0)
+                    mg_l = (dl_s > 45.0) & (gl_s > bl_s + 8.0) & (bl_s >= 0.42 * gl_s) & ((gl_s - rl_s) > 65.0) & (rl_s < 105.0)
                     n_grn_s += mg_l.astype(np.int8)
                     if s_idx in (0, 2):
                         ms_outer_grn |= mg_l
@@ -2799,17 +2799,19 @@ def extract_chart_from_video(
         }
 
     # Step 2a-2: For 8B, confirm true 3-lane Triggers via exact physical 3-lane span + DJMAX default
-    # crimson-rose color invariant (measured across 4.6M real pixels: B/R in [0.18..0.65], G/R < 0.20,
-    # R - B > 30):
+    # crimson-rose color invariant (measured across 4.6M+ real pixels: B/R in [0.18..0.65], G/R < 0.20,
+    # R - B > 30, B - G >= 28):
     # - Eliminates 100% of fake triggers from pure-red main notes (CHUNITHM/X-MAS/S.F./ALiCE B/R < 0.08),
+    # - Eliminates 100% of fake triggers from glossy warm-red main notes (O.N.G.E.K.I. B - G <= 24),
     # - Eliminates 100% of fake triggers from neon-magenta outlines (TECHNIKA 1 B/R = 1.00),
     # - Eliminates 100% of fake triggers from hot-pink borders (TEKKEN G/R = 0.255),
-    # - Bridges both interior 2-lane chord sandwiches AND double-occluded long triggers cleanly!
+    # - Resilient to wide overhanging notes (CHUNITHM yellow L2, GROOVE COASTER L2+L3 LNs) bleeding into
+    #   inter-lane gaps via 2-lane pure-crimson confirmation + adjacent crimson-bleed gap confirmation!
     trig_gap_base: Dict[str, Tuple[np.ndarray, np.ndarray, np.ndarray, Dict[str, np.ndarray]]] = {}
     tl_trig_cov = np.zeros((T, Y), dtype=bool)
     tr_trig_cov = np.zeros((T, Y), dtype=bool)
     if mode == "8B":
-        k_trig_zone = np.ones((3, 13), dtype=np.uint8)
+        k_trig_zone = np.ones((3, 5), dtype=np.uint8)
         k_open_ln = k_open_ln_s
         k_seed_dil = k_seed_dil_s
         for side_key, trig_name in [("L", "TL"), ("R", "TR")]:
@@ -2821,8 +2823,15 @@ def extract_chart_from_video(
                 & ((r_g1 - g_g1) > 65.0)
                 & ((r_g1 - b_g1) > 30.0)
                 & (b_g1 >= 0.16 * r_g1)
-                & ((g_g1 - b_g1) < 12.0)
+                & ((b_g1 - g_g1) >= 28.0)
                 & (g_g1 < 0.20 * r_g1)
+            )
+            mt1_bleed = (
+                (diff_g1 > 45.0)
+                & (r_g1 > 150.0)
+                & ((r_g1 - g_g1) > 85.0)
+                & ((r_g1 - b_g1) > 40.0)
+                & ((b_g1 - g_g1) >= 14.0)
             )
             diff_g1_t = np.where(mt1, diff_g1, 0.0)
             span_lanes = ("1", "2", "3") if side_key == "L" else ("4", "5", "6")
@@ -2843,7 +2852,7 @@ def extract_chart_from_video(
                         & ((r_l - g_l) > 65.0)
                         & ((r_l - b_l) > 30.0)
                         & (b_l >= 0.16 * r_l)
-                        & ((g_l - b_l) < 12.0)
+                        & ((b_l - g_l) >= 28.0)
                         & (g_l < 0.20 * r_l)
                     )
                     lane_mt_map[sk_ln] = mt_l
@@ -2863,11 +2872,22 @@ def extract_chart_from_video(
                     & ((r2 - g2) > 65.0)
                     & ((r2 - b2) > 30.0)
                     & (b2 >= 0.16 * r2)
-                    & ((g2 - b2) < 12.0)
+                    & ((b2 - g2) >= 28.0)
                     & (g2 < 0.20 * r2)
                 )
+                mt2_bleed = (
+                    (diff2 > 45.0)
+                    & (r2 > 150.0)
+                    & ((r2 - g2) > 85.0)
+                    & ((r2 - b2) > 40.0)
+                    & ((b2 - g2) >= 14.0)
+                )
                 mt_outer_red = lane_mt_map[span_lanes[0]] | lane_mt_map[span_lanes[2]]
-                mt_conf = ((mt1 & mt2) | ((mt1 | mt2) & mt_outer_red)) & (n_active_lanes == 3)
+                # Gap 1 is L(1|2) on left or R(5|6) on right; Gap 2 is L2(2|3) on left or R2(4|5) on right.
+                outer_adj_1 = lane_mt_map[span_lanes[0]] if side_key == "L" else lane_mt_map[span_lanes[2]]
+                outer_adj_2 = lane_mt_map[span_lanes[2]] if side_key == "L" else lane_mt_map[span_lanes[0]]
+                mt_overhang = (n_red_lanes >= 2) | (outer_adj_1 & mt1_bleed) | (outer_adj_2 & mt2_bleed)
+                mt_conf = ((mt1 & mt2) | ((mt1 | mt2) & mt_outer_red) | mt_overhang) & (n_active_lanes == 3)
                 if trim_t0 > 0:
                     mt_conf[:trim_t0, :] = False
                 if trim_t1 + 1 < T:
@@ -2896,7 +2916,10 @@ def extract_chart_from_video(
                 mt_gap = mt_conf | ((mt1 | mt2) & (n_active_lanes == 3) & t_zone)
                 diff_tr = np.where(
                     mt_gap,
-                    np.maximum(np.maximum(diff_g1_t, np.where(mt2, diff2, 0.0)), np.where(mt_bridge, lane_red_diff, 0.0)),
+                    np.maximum(
+                        np.maximum(diff_g1_t, np.where(mt2, diff2, 0.0)),
+                        np.where(mt_bridge | mt_overhang, lane_red_diff, 0.0),
+                    ),
                     0.0,
                 )
             else:
@@ -2931,7 +2954,7 @@ def extract_chart_from_video(
         arr = lanes_arr[k]
         diff = diffs_main[k]
         b_c, g_c, r_c = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
-        is_green_side = (g_c > 145.0) & (g_c > b_c + 8.0) & (r_c < 100.0) & ((g_c - r_c) > 75.0) & lane_side_cov[k]
+        is_green_side = (g_c > 145.0) & (g_c > b_c + 8.0) & (b_c >= 0.42 * g_c) & (r_c < 100.0) & ((g_c - r_c) > 75.0) & lane_side_cov[k]
         is_red_trig = (
             (mode == "8B")
             & (r_c > 115.0)
@@ -2939,7 +2962,7 @@ def extract_chart_from_video(
             & ((r_c - g_c) > 55.0)
             & ((r_c - b_c) > 30.0)
             & (b_c >= 0.16 * r_c)
-            & ((g_c - b_c) < 12.0)
+            & ((b_c - g_c) >= 28.0)
             & (g_c < 0.20 * r_c)
             & lane_trig_cov[k]
         )
@@ -2955,7 +2978,7 @@ def extract_chart_from_video(
             if has_s_cov:
                 px_s = arr_s[s_cov_k].astype(np.float32)
                 bs, gs, rs = px_s[:, 0], px_s[:, 1], px_s[:, 2]
-                is_gs = (gs > 145.0) & (gs > bs + 8.0) & (rs < 100.0) & ((gs - rs) > 75.0)
+                is_gs = (gs > 145.0) & (gs > bs + 8.0) & (bs >= 0.42 * gs) & (rs < 100.0) & ((gs - rs) > 75.0)
                 if np.any(is_gs):
                     sub_v = ds_k[s_cov_k]
                     sub_v[is_gs] = 0.0
@@ -2969,7 +2992,7 @@ def extract_chart_from_video(
                     & ((rt - gt) > 55.0)
                     & ((rt - bt) > 30.0)
                     & (bt >= 0.16 * rt)
-                    & ((gt - bt) < 12.0)
+                    & ((bt - gt) >= 28.0)
                     & (gt < 0.20 * rt)
                 )
                 if np.any(is_rs):
@@ -3031,7 +3054,7 @@ def extract_chart_from_video(
             bg_h = np.median(arr_h[bg_slice_idx], axis=0)
             diff_h = np.max(np.abs(arr_h - bg_h[None, :, :]), axis=2)
             bh, gh, rh = arr_h[:, :, 0], arr_h[:, :, 1], arr_h[:, :, 2]
-            is_g_h = (gh > 145.0) & (gh > bh + 8.0) & (rh < 100.0) & ((gh - rh) > 75.0)
+            is_g_h = (gh > 145.0) & (gh > bh + 8.0) & (bh >= 0.42 * gh) & (rh < 100.0) & ((gh - rh) > 75.0)
             m_h = (diff_h > 55.0) & (~is_g_h)
             if trim_t0 > 0:
                 m_h[:trim_t0, :] = False
@@ -3088,7 +3111,7 @@ def extract_chart_from_video(
             h_prev = prev[1] - prev[0] + 1
             h_cur = cur[1] - cur[0] + 1
             h_min, h_max = (h_prev, h_cur) if h_prev < h_cur else (h_cur, h_prev)
-            if (gap <= 3 and h_min <= 9 and h_max >= 28) or (gap <= 2 and h_min <= 9 and h_max <= 15):
+            if (gap <= 3 and h_min <= 11 and h_max >= 32) or (gap <= 3 and h_min <= 9 and h_max >= 28) or (gap <= 2 and h_min <= 9 and h_max <= 15):
                 out_r[-1] = (prev[0], cur[1], prev[2], cur[3])
             else:
                 out_r.append(cur)
