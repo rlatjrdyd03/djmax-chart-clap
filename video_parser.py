@@ -305,7 +305,7 @@ def auto_detect_gear_roi(video_path: Path, mode: str = "4B") -> Dict[str, Any]:
     # decode corrupted P-frames on random seek, so sample them sequentially via FFmpeg instead.
     if n >= 10 and info.get("seekable", True):
         cap = cv2.VideoCapture(str(video_path))
-        idxs = np.linspace(int(n * 0.14), int(n * 0.86), 24, dtype=int)
+        idxs = np.linspace(int(n * 0.10), int(n * 0.90), 40, dtype=int)
         for fi in idxs:
             cap.set(cv2.CAP_PROP_POS_FRAMES, int(fi))
             ok, fr = cap.read()
@@ -368,15 +368,22 @@ def auto_detect_gear_roi(video_path: Path, mode: str = "4B") -> Dict[str, Any]:
     # Notes are blazing bright bursts (vpos > 100) over a steady bg, whereas dim/dark BGAs only
     # flicker slightly (vpos ~45..85) and bright moving BGAs fluctuate symmetrically (high hit_neg).
     # Vertical edge energy (|vpos[y+4] - vpos[y]| > 70) further favors crisp falling notes over flat BGA flashes.
+    # Require >=3 distinct gameplay frames with bright notes in a column (not >=2 hits on the exact same
+    # (y, x) pixel!) so thin high-speed tap notes (e.g. RESPECT 6B @ 5.8x) never leave a quiet interior
+    # lane below threshold and split the highway in half, while still rejecting 1-2 frame flashes/transitions!
+    y_scan_a, y_scan_b = int(sh * 0.06), int(sh * 0.56)
     hit_pos_100 = (vpos > 100).sum(axis=0)  # (sh, sw)
     hit_pos = (vpos > 45).sum(axis=0)       # (sh, sw)
     hit_neg = (vneg > 45).sum(axis=0)       # (sh, sw)
+    col_frames_100 = ((vpos[:, y_scan_a:y_scan_b, :] > 100).sum(axis=1) >= 4).sum(axis=0)  # (sw,)
+    min_col_frames = min(3, max(2, n_vf // 6))
     edge_step = max(2, int(round(sh * 4.0 / 540.0)))
     v_edge = (np.abs(vpos[:, edge_step:, :].astype(np.int16) - vpos[:, :-edge_step, :].astype(np.int16)) > 70).sum(axis=0)
     max_note_hits = max(4, int(n_vf * 0.72))
     bright_mask = (
-        (hit_pos_100 >= 2)
+        (hit_pos_100 >= 1)
         & (hit_pos_100 <= max_note_hits)
+        & (col_frames_100[None, :] >= min_col_frames)
         & (hit_neg <= np.maximum(2, (hit_pos * 0.55).astype(np.int32)))
     )
     note_mask = (
@@ -390,7 +397,6 @@ def auto_detect_gear_roi(video_path: Path, mode: str = "4B") -> Dict[str, Any]:
     # Scan upper highway (6%..56% of height) above MAX 100% / circular hit-explosion halos
     # so big hit effects & side fever rails never bloat [x0, x1].
     # Gear width scales with screen HEIGHT (sh), never ultrawide width (sw)!
-    y_scan_a, y_scan_b = int(sh * 0.06), int(sh * 0.56)
     max_hw = int(min(sw * 0.72, sh * 0.74))
     min_hw = max(36, int(sh * 0.18))
     gap_tol = max(6, int(sh * 0.06))
@@ -2720,8 +2726,8 @@ def extract_chart_from_video(
                     np.maximum(grn_lane_diff, np.where(mg_l, dl_s, 0.0), out=grn_lane_diff)
                 ms = ((ms1 & ms2) | ((ms1 | ms2) & ms_outer_grn)) & (n_act_s == 3)
                 if mode == "6B":
-                    teal1 = (diff > 45.0) & (g_c >= 0.72 * b_c) & ((g_c - r_c) > 20.0) & (g_c > 95.0) & (~is_red)
-                    teal2 = (diff2_s > 45.0) & (g2_s >= 0.72 * b2_s) & ((g2_s - r2_s) > 20.0) & (g2_s > 95.0)
+                    teal1 = (diff > 45.0) & (g_c >= 0.85 * b_c) & ((g_c - r_c) > 65.0) & (r_c < 105.0) & (g_c > 95.0) & (~is_red)
+                    teal2 = (diff2_s > 45.0) & (g2_s >= 0.85 * b2_s) & ((g2_s - r2_s) > 65.0) & (r2_s < 105.0) & (g2_s > 95.0) & (~is_red2)
                     ms = ms | (teal1 & teal2 & (n_act_s == 3))
                 if trim_t0 > 0:
                     ms[:trim_t0, :] = False
