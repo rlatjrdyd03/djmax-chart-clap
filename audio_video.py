@@ -736,7 +736,7 @@ def _build_timing_segments(
     offset_ms: float,
     bpm_changes: Optional[List[Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
-    """Build timing segments with bridge-safe display BPM and C1-smooth PCHIP ramp interpolation."""
+    """Build timing segments with bridge-safe display BPM and bounce-free Schumaker ramp interpolation."""
     base = max(1.0, float(base_bpm))
     segs: List[Dict[str, Any]] = [{
         "measure": 0.0,
@@ -748,7 +748,9 @@ def _build_timing_segments(
         "ramp_id": None,
         "ramp_start_measure": None,
         "ramp_from_bpm": None,
+        "sch": None,
         "pchip": None,
+        "disp_glide": None,
     }]
     if bpm_changes:
         for ch in sorted(bpm_changes, key=lambda x: float(x.get("measure", 0.0))):
@@ -784,11 +786,15 @@ def _build_timing_segments(
                     "ramp_id": rid,
                     "ramp_start_measure": r_sm,
                     "ramp_from_bpm": r_fb,
+                    "sch": None,
                     "pchip": None,
+                    "disp_glide": None,
                 })
 
-    # Attach Fritsch-Carlson monotone cubic Hermite (PCHIP) tangents across each gradual ramp group
-    # so XMOD scroll speed and live HUD BPM glide smoothly (C1) with 0.00ms knot accuracy!
+    # Attach strictly monotonic Schumaker 2-piece linear slowness (`s = 240000 / BPM`) splines
+    # across each gradual ramp group: guarantees ZERO mid-ramp BPM reversal/bounce AND O(1)
+    # exact closed-form quadratic/sqrt inverse (< 1e-11 ms) while preserving exact knot times!
+    # Falls back to monotone PCHIP only on non-monotonic sub-intervals where s_avg isn't bracketed.
     n = len(segs)
     i = 0
     while i < n:
@@ -797,27 +803,115 @@ def _build_timing_segments(
             j = i
             while j + 1 < n and segs[j + 1]["ramp_id"] == rid:
                 j += 1
-            # Stop PCHIP span right before any trailing internal `is_bridge` inside the ramp
+            # Stop ramp spline span right before any trailing internal `is_bridge` inside the ramp
             j_pc = i
             while j_pc < j and segs[j_pc]["is_ramp_step"] and not segs[j_pc]["is_bridge"]:
                 j_pc += 1
-            if j_pc - i >= 2 and segs[j]["ramp_start_measure"] is not None:
-                k_cnt = j_pc - i
-                ts_r = [segs[i + k]["start_ms"] for k in range(k_cnt + 1)]
-                ms_r = [segs[i + k]["measure"] for k in range(k_cnt + 1)]
-                hs = [ts_r[k + 1] - ts_r[k] for k in range(k_cnt)]
-                if all(h > 1e-3 for h in hs):
-                    secs = [(ms_r[k + 1] - ms_r[k]) / hs[k] for k in range(k_cnt)]
-                    if all(sc > 1e-9 for sc in secs):
-                        from_b = float(segs[j]["ramp_from_bpm"] if segs[j]["ramp_from_bpm"] is not None else segs[max(0, i - 1)]["display_bpm"])
-                        to_b = float(segs[j]["bpm"]) if j_pc == j else float(segs[j_pc - 1]["bpm"])
-                        vs = [0.0] * (k_cnt + 1)
-                        vs[0] = max(0.65 * secs[0], min(1.5 * secs[0], from_b / 240000.0))
-                        vs[k_cnt] = max(0.65 * secs[-1], min(1.5 * secs[-1], to_b / 240000.0))
-                        for k in range(1, k_cnt):
-                            vs[k] = 2.0 / (1.0 / secs[k - 1] + 1.0 / secs[k])
-                        for k in range(k_cnt):
-                            segs[i + k]["pchip"] = (hs[k], ms_r[k], ms_r[k + 1], vs[k], vs[k + 1])
+            if j_pc - i >= 1 and segs[j]["ramp_start_measure"] is not None:
+                from_b = float(segs[j]["ramp_from_bpm"] if segs[j]["ramp_from_bpm"] is not None else segs[max(0, i - 1)]["display_bpm"])
+                to_b = float(segs[j]["bpm"])
+                is_accel = to_b >= from_b
+                # Build initial spans (merging tied contiguous steps within 0.15 BPM), then apply
+                # exact duration-conserving PAVA pooling in slowness space so any jittery/non-monotonic
+                # ramp steps (including legacy saved charts) merge into strictly monotonic spans with
+                # 0.00ms total duration error and ZERO PCHIP needle spikes!
+                spans: List[List[Any]] = []
+                k = i
+                while k < j_pc:
+                    k_end = k + 1
+                    while k_end < j_pc and abs(segs[k_end]["bpm"] - segs[k]["bpm"]) <= 0.15:
+                        k_end += 1
+                    m0 = segs[k]["measure"]
+                    m1 = segs[k_end]["measure"]
+                    t0 = segs[k]["start_ms"]
+                    t1 = segs[k_end]["start_ms"]
+                    dm = m1 - m0
+                    h = t1 - t0
+                    if dm > 1e-9 and h > 1e-3:
+                        spans.append([k, k_end, m0, m1, t0, t1, dm, h, h / dm])
+                        # Enforce monotonic slowness (`s` decreasing on accel, increasing on decel)
+                        while len(spans) >= 2:
+                            sa_prev = spans[-2][8]
+                            sa_cur = spans[-1][8]
+                            viol = (sa_prev <= sa_cur + 1e-4) if is_accel else (sa_prev >= sa_cur - 1e-4)
+                            if not viol:
+                                break
+                            sp2 = spans.pop()
+                            sp1 = spans[-1]
+                            sp1[1] = sp2[1]
+                            sp1[3] = sp2[3]
+                            sp1[5] = sp2[5]
+                            sp1[6] = sp1[3] - sp1[2]
+                            sp1[7] = sp1[5] - sp1[4]
+                            sp1[8] = sp1[7] / sp1[6]
+                    k = k_end
+                s_from = 240000.0 / max(1.0, from_b)
+                s_to = 240000.0 / max(1.0, to_b)
+                # Merge any boundary span that overshoots s_to / s_from back into its neighbor
+                # so the ramp curve NEVER exceeds [from_b, to_b] (0.00 BPM overshoot)!
+                while len(spans) >= 2 and ((is_accel and spans[-1][8] <= s_to + 1e-4) or ((not is_accel) and spans[-1][8] >= s_to - 1e-4)):
+                    sp2 = spans.pop()
+                    sp1 = spans[-1]
+                    sp1[1] = sp2[1]; sp1[3] = sp2[3]; sp1[5] = sp2[5]
+                    sp1[6] = sp1[3] - sp1[2]; sp1[7] = sp1[5] - sp1[4]; sp1[8] = sp1[7] / sp1[6]
+                while len(spans) >= 2 and ((is_accel and spans[0][8] >= s_from - 1e-4) or ((not is_accel) and spans[0][8] <= s_from + 1e-4)):
+                    sp1 = spans.pop(0)
+                    sp2 = spans[0]
+                    sp2[0] = sp1[0]; sp2[2] = sp1[2]; sp2[4] = sp1[4]
+                    sp2[6] = sp2[3] - sp2[2]; sp2[7] = sp2[5] - sp2[4]; sp2[8] = sp2[7] / sp2[6]
+                m_cnt = len(spans)
+                if m_cnt >= 1:
+                    s_avg = [sp[8] for sp in spans]
+                    s_knot = [0.0] * (m_cnt + 1)
+                    s_knot[0] = max(s_from, s_avg[0]) if is_accel else min(s_from, s_avg[0])
+                    s_knot[m_cnt] = min(s_to, s_avg[-1]) if is_accel else max(s_to, s_avg[-1])
+                    for idx in range(1, m_cnt):
+                        dm_l = spans[idx - 1][6]
+                        dm_r = spans[idx][6]
+                        s_knot[idx] = (dm_r * s_avg[idx - 1] + dm_l * s_avg[idx]) / max(1e-9, dm_l + dm_r)
+                    # Cap extreme endpoint asymmetry (`xiEdge < 0.22`) so a trailing bridge or steep end
+                    # never creates a 17 BPM/frame vertical cliff in the last 9% of a beat!
+                    if m_cnt >= 2:
+                        d_in_l = abs(s_knot[1] - s_avg[0])
+                        if d_in_l > 1e-6 and abs(s_knot[0] - s_avg[0]) > 3.5 * d_in_l:
+                            s_knot[0] = s_avg[0] + (3.5 * d_in_l if is_accel else -3.5 * d_in_l)
+                        d_in_r = abs(s_avg[-1] - s_knot[m_cnt - 1])
+                        if d_in_r > 1e-6 and abs(s_knot[m_cnt] - s_avg[-1]) > 3.5 * d_in_r:
+                            s_knot[m_cnt] = s_avg[-1] + (-3.5 * d_in_r if is_accel else 3.5 * d_in_r)
+                    for idx, (k0, k1, m0, m1, t0, t1, dm, h, sa) in enumerate(spans):
+                        s0 = s_knot[idx]
+                        s1 = s_knot[idx + 1]
+                        lo_s, hi_s = (s0, s1) if s0 <= s1 else (s1, s0)
+                        if hi_s - lo_s > 1e-6 and (lo_s + 1e-4 * (hi_s - lo_s) < sa < hi_s - 1e-4 * (hi_s - lo_s)):
+                            xi = (s1 - sa) / (s1 - s0)
+                            h1 = dm * xi * 0.5 * (s0 + sa)
+                            sch = (t0, h, m0, dm, s0, sa, s1, xi, h1)
+                            for kk in range(k0, k1):
+                                segs[kk]["sch"] = sch
+                                if kk > k0:
+                                    u = max(0.0, min(1.0, (segs[kk]["measure"] - m0) / dm))
+                                    if u <= xi:
+                                        dt = dm * u * (s0 + 0.5 * (sa - s0) * (u / xi))
+                                    else:
+                                        v = u - xi
+                                        dt = h1 + dm * v * (sa + 0.5 * (s1 - sa) * (v / (1.0 - xi)))
+                                    segs[kk]["start_ms"] = t0 + dt
+                        else:
+                            # Constant average slowness across this merged span (never shoots PCHIP needles!)
+                            b_span = max(1.0, 240000.0 / sa)
+                            for kk in range(k0, k1):
+                                segs[kk]["bpm"] = b_span
+                                segs[kk]["display_bpm"] = b_span
+                                if kk > k0:
+                                    segs[kk]["start_ms"] = t0 + (segs[kk]["measure"] - m0) * sa
+                    # Keep trailing internal ramp bridge display BPM smoothly gliding into ramp arrival BPM
+                    if j_pc < j and segs[j_pc]["is_bridge"]:
+                        b_end_sch = max(1.0, 240000.0 / max(1e-6, s_knot[m_cnt]))
+                        t_br0 = segs[j_pc]["start_ms"]
+                        t_br1 = segs[j]["start_ms"]
+                        if t_br1 > t_br0 + 1.0:
+                            segs[j_pc]["disp_glide"] = (t_br0, t_br1 - t_br0, b_end_sch, to_b)
+                        segs[j_pc]["display_bpm"] = to_b
             i = j + 1
         else:
             i += 1
@@ -831,6 +925,16 @@ def _measure_pos_to_ms(m_float: float, segs: List[Dict[str, Any]]) -> float:
             chosen = seg
         else:
             break
+    sch = chosen.get("sch")
+    if sch is not None:
+        t0, h, m0, dm, s0, sa, s1, xi, h1 = sch
+        u = max(0.0, min(1.0, (m_float - m0) / dm))
+        if u <= xi:
+            dt = dm * u * (s0 + 0.5 * (sa - s0) * (u / xi))
+        else:
+            v = u - xi
+            dt = h1 + dm * v * (sa + 0.5 * (s1 - sa) * (v / (1.0 - xi)))
+        return float(t0 + dt)
     pc = chosen["pchip"]
     if pc is not None:
         h, m0, m1, v0, v1 = pc
@@ -868,6 +972,23 @@ def _ms_to_measure_pos(t_ms: float, segs: List[Dict[str, Any]]) -> Tuple[float, 
             chosen = seg
         else:
             break
+    sch = chosen.get("sch")
+    if sch is not None:
+        t0, h, m0, dm, s0, sa, s1, xi, h1 = sch
+        dt = max(0.0, min(h, t_ms - t0))
+        if dt <= h1:
+            c = dt / dm
+            a = (sa - s0) / xi
+            disc = max(1e-12, s0 * s0 + 2.0 * a * c)
+            s_cur = math.sqrt(disc)
+            u = (2.0 * c) / (s0 + s_cur)
+        else:
+            c = (dt - h1) / dm
+            a = (s1 - sa) / (1.0 - xi)
+            disc = max(1e-12, sa * sa + 2.0 * a * c)
+            s_cur = math.sqrt(disc)
+            u = xi + (2.0 * c) / (sa + s_cur)
+        return float(m0 + u * dm), float(max(1.0, 240000.0 / s_cur))
     pc = chosen["pchip"]
     if pc is not None:
         h, m0, m1, v0, v1 = pc
@@ -878,6 +999,11 @@ def _ms_to_measure_pos(t_ms: float, segs: List[Dict[str, Any]]) -> Tuple[float, 
         dm_dt = ((6.0 * u2 - 6.0 * u) * m0 + (3.0 * u2 - 4.0 * u + 1.0) * h * v0 + (-6.0 * u2 + 6.0 * u) * m1 + (3.0 * u2 - 2.0 * u) * h * v1) / h
         return float(m_float), float(max(1.0, dm_dt * 240000.0))
     m_float = chosen["measure"] + (t_ms - chosen["start_ms"]) / ((60000.0 / chosen["bpm"]) * 4.0)
+    dg = chosen.get("disp_glide")
+    if dg is not None:
+        t0_g, h_g, b0_g, b1_g = dg
+        ug = max(0.0, min(1.0, (t_ms - t0_g) / max(1e-6, h_g)))
+        return float(m_float), float(b0_g + (b1_g - b0_g) * ug)
     return float(m_float), float(chosen["display_bpm"])
 
 

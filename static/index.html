@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>채보 박자·클랩 분석기</title>
-  <link rel="stylesheet" href="/static/style.css?v=20" />
+  <link rel="stylesheet" href="/static/style.css?v=23" />
 </head>
 <body>
   <!-- Single Clean Top Bar -->
@@ -126,6 +126,14 @@
             <div class="field-ctrl">
               <input type="number" id="numBpm" class="mono-input w-72" value="170.0" min="20" max="999" step="0.5" />
             </div>
+          </div>
+
+          <div class="bpm-graph-wrap" id="bpmGraphWrap" hidden>
+            <div class="bpm-graph-head">
+              <span>BPM 흐름</span>
+              <span id="lblBpmGraphRange" class="mono bpm-graph-range"></span>
+            </div>
+            <canvas id="bpmGraphCanvas" height="92" title="클릭·드래그하여 이동 (변속 구간 진입 시 자동 확대)"></canvas>
           </div>
 
           <div class="subsec" id="soflanWrap" hidden>
@@ -447,6 +455,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=34"></script>
+  <script src="/static/app.js?v=40"></script>
 </body>
 </html>

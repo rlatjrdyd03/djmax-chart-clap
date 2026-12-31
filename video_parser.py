@@ -41,22 +41,44 @@ def _find_runs_1d(mask: np.ndarray, min_len: int = 5) -> List[Tuple[int, int]]:
     return [(int(s), int(e)) for s, e in zip(starts, ends) if (e - s + 1) >= min_len]
 
 
+def _fast_median_small(vals: List[float]) -> float:
+    """Bit-identical median for small non-empty 1D float lists without NumPy dispatch overhead."""
+    n = len(vals)
+    if n == 1:
+        return float(vals[0])
+    s = sorted(vals)
+    mid = n >> 1
+    return float(s[mid]) if (n & 1) else 0.5 * (float(s[mid - 1]) + float(s[mid]))
+
+
+def _max_abs_diff_3c(arr_f32: np.ndarray, bg_f32: np.ndarray) -> np.ndarray:
+    """SIMD-friendly 3-channel max(|arr - bg|) avoiding slow strided np.max(..., axis=2)."""
+    c0, c1, c2 = cv2.split(arr_f32)
+    d0 = c0 - bg_f32[None, :, 0]
+    d1 = c1 - bg_f32[None, :, 1]
+    d2 = c2 - bg_f32[None, :, 2]
+    np.abs(d0, out=d0)
+    np.abs(d1, out=d1)
+    np.abs(d2, out=d2)
+    return cv2.max(cv2.max(d0, d1), d2)
+
+
 def _find_runs_1d_subpixel(
     mask: np.ndarray,
     min_len: int = 5,
     diff_1d: Optional[np.ndarray] = None,
     thresh: float = 55.0,
 ) -> List[Tuple[int, int, float, float]]:
-    if mask.size == 0:
+    if mask.size == 0 or not mask.any():
         return []
-    padded = np.empty(mask.size + 2, dtype=np.int8)
-    padded[0] = 0
-    padded[1:-1] = mask.astype(np.int8)
-    padded[-1] = 0
-    diff = np.diff(padded)
-    starts = np.where(diff == 1)[0]
-    ends = np.where(diff == -1)[0] - 1
+    chg = np.flatnonzero(mask[1:] != mask[:-1]) + 1
     Y = mask.size
+    if mask[0]:
+        starts = np.concatenate(([0], chg[1::2]))
+        ends = np.concatenate((chg[0::2] - 1, [Y - 1])) if mask[-1] else (chg[0::2] - 1)
+    else:
+        starts = chg[0::2]
+        ends = np.concatenate((chg[1::2] - 1, [Y - 1])) if mask[-1] else (chg[1::2] - 1)
     out: List[Tuple[int, int, float, float]] = []
     for s_raw, e_raw in zip(starts, ends):
         s, e = int(s_raw), int(e_raw)
@@ -1395,7 +1417,11 @@ def _gate_barlines(
                 break
         seg_dom_bpm = float(s_match["bpm"])
     dom_notes = [n for n in notes if ts[s_dom] <= float(n["time_ms"]) <= ts[e_dom]]
-    if seg_dom_bpm is not None and abs((seg_dom_bpm / max(1.0, dom_bar_bpm)) - 1.0) <= 0.08:
+    seg_matches_mult = (
+        seg_dom_bpm is not None
+        and any(abs((seg_dom_bpm / max(1.0, dom_bar_bpm)) - cm) / cm <= 0.08 for cm in (0.5, 1.0, 2.0))
+    )
+    if seg_matches_mult:
         note_dom_bpm = seg_dom_bpm
     elif len(dom_notes) >= 20:
         note_dom_bpm, _ = _estimate_bpm_and_offset(dom_notes, user_bpm=None)
@@ -1668,8 +1694,8 @@ def _project_monotonic_ramp_knots(
     mean_dt = t_tot / float(n)
     b_lo_ref = min(b_start, b_end)
     b_hi_ref = max(b_start, b_end)
-    dt_min = min(60000.0 / b_hi_ref, mean_dt * 0.99) * 0.985
-    dt_max = max(60000.0 / b_lo_ref, mean_dt * 1.01) * 1.015
+    dt_min = min(60000.0 / b_hi_ref, mean_dt * 0.999)
+    dt_max = max(60000.0 / b_lo_ref, mean_dt * 1.001)
     if float(mono.min()) < dt_min or float(mono.max()) > dt_max:
         lo_l = dt_min - float(mono.max())
         hi_l = dt_max - float(mono.min())
@@ -1711,7 +1737,15 @@ def _project_monotonic_ramp_knots(
                 return float(np.percentile(es, 90))
             p90_old = _p90_res(q_ts)
             p90_new = _p90_res(q_new)
-            if p90_new > max(9.5, p90_old + 5.0):
+            # Measure how badly `q_ts` violates monotonic bounds (overshoot or backward reversal).
+            # When `q_ts` contains severe jitter spikes (>= 4 BPM overshoot or >= 5 BPM reversal),
+            # relax the note-residual gate so genuine monotonic projection cleans up fake sawtooths!
+            bpms_raw = 60000.0 / np.maximum(30.0, dts)
+            rev_bpm = float(np.max(bpms_raw[:-1] - bpms_raw[1:])) if accel else float(np.max(bpms_raw[1:] - bpms_raw[:-1]))
+            over_bpm = max(0.0, float(np.max(bpms_raw)) - b_hi_ref, b_lo_ref - float(np.min(bpms_raw)))
+            has_spike = (rev_bpm >= 3.0) or (over_bpm >= 1.5)
+            p90_cap = max(16.0, p90_old + 10.0) if has_spike else max(9.5, p90_old + 5.0)
+            if p90_new > p90_cap:
                 return q_ts
 
     return q_new
@@ -1806,10 +1840,14 @@ def _apply_surgical_barline_hybrid(
     dms = np.diff(m_bar_rel)
     bpm_bar = 240000.0 * dms / np.maximum(1.0, dts)
 
+    # Double-barline charts (`bar_mult >= 1.9`) have 2x longer intervals (half relative jitter,
+    # 2x larger per-interval ramp delta), so use a tighter 0.8% plateau tolerance to avoid
+    # merging gentle ramp steps into false 2-bar plateaus.
+    span_tol = 0.008 if bar_mult >= 1.9 else 0.012
     spans: List[Dict[str, Any]] = []
     for i in range(M - 1):
         b_i = float(bpm_bar[i])
-        if spans and abs(b_i - spans[-1]["med_bpm"]) / max(1.0, spans[-1]["med_bpm"]) <= 0.012:
+        if spans and abs(b_i - spans[-1]["med_bpm"]) / max(1.0, spans[-1]["med_bpm"]) <= span_tol:
             spans[-1]["e"] = i + 1
             spans[-1]["bpms"].append(b_i)
             spans[-1]["med_bpm"] = float(np.median(spans[-1]["bpms"]))
@@ -1821,7 +1859,7 @@ def _apply_surgical_barline_hybrid(
         sp["n_int"] = e_i - s_i
         b_ex = 240000.0 * sp["dm_tot"] / max(1.0, float(t_bar[e_i] - t_bar[s_i]))
         sp["bpm"] = float(round(b_ex)) if abs(b_ex - round(b_ex)) <= 0.42 else round(b_ex, 2)
-        sp["is_plat"] = (sp["n_int"] >= 2) or (sp["dm_tot"] >= 2.0)
+        sp["is_plat"] = (sp["n_int"] >= 2) or (sp["dm_tot"] >= 2.0 * max(1.0, bar_mult))
 
     first_nt = float(notes[0]["time_ms"]) if notes else float(t_bar[0])
     open_sp = next((sp for sp in spans if sp["is_plat"] and t_bar[sp["e"]] >= first_nt), spans[0])
@@ -1974,7 +2012,9 @@ def _apply_surgical_barline_hybrid(
                     q_ts_r = [t_L_clk] + [_ramp_t(mq) for mq in q_ms_r[1:-1]] + [t_R_tgt]
                     b_lo_ok = max(25.0, 0.65 * min(B_L, B_R))
                     b_hi_ok = min(640.0, 1.35 * max(B_L, B_R))
-                    q_ts_r, op1_ref = _refine_ramp_knots_with_notes(q_ts_r, notes, b_lo_ok, b_hi_ok)
+                    b_lo_ref = max(b_lo_ok, 0.94 * min(B_L, B_R))
+                    b_hi_ref = min(b_hi_ok, 1.06 * max(B_L, B_R))
+                    q_ts_r, op1_ref = _refine_ramp_knots_with_notes(q_ts_r, notes, b_lo_ref, b_hi_ref)
                     q_ts_r = _project_monotonic_ramp_knots(q_ts_r, B_L, B_R, notes)
                     curv_thr_r = 1.8 if op1_ref else 3.5
                     r_chunks: List[Tuple[float, float, float]] = []
@@ -2292,6 +2332,23 @@ def _recover_corrupted_plateaus(
         if len(p_idx_list) < 12:
             continue
 
+        # Never overwrite an existing genuine continuous ramp (short `is_ramp_step` micro-steps
+        # with dm <= 1.55m, excluding long flat arrival plateaus) covering >=35% of this plateau.
+        ramp_ov_ms = 0.0
+        for s_i, s_seg in enumerate(segs):
+            if not s_seg.get("is_ramp_step"):
+                continue
+            s0 = float(s_seg["start_ms"])
+            s1 = float(segs[s_i + 1]["start_ms"]) if s_i + 1 < len(segs) else (pe_ms + 1000.0)
+            dm_seg = (float(segs[s_i + 1]["start_m"]) - float(s_seg["start_m"])) if s_i + 1 < len(segs) else 99.0
+            if dm_seg > 1.55:
+                continue
+            ov = min(s1, pe_ms) - max(s0, ps_ms)
+            if ov > 0.0:
+                ramp_ov_ms += ov
+        if ramp_ov_ms >= 0.35 * max(1.0, pe_ms - ps_ms):
+            continue
+
         # 1) Measure current 1/16|1/24 error under existing soflan_segs + drift
         cur_errs = []
         for ni in p_idx_list:
@@ -2363,9 +2420,14 @@ def _recover_corrupted_plateaus(
             b_est, _ = _estimate_bpm_and_offset(p_notes_view, user_bpm=None)
             b_est_q = float(round(b_est)) if abs(b_est - round(b_est)) <= 0.45 else round(float(b_est), 2)
             if 15.0 <= b_est_q <= 640.0:
-                if 0.46 <= (b_est_q / max(1.0, b_loc_ref)) <= 0.54 and (b_est_q * 2.0 <= 640.0):
+                b_oct_ref = (
+                    float(base_bpm_ref) * (float(_pv) / float(v_open))
+                    if (v_open is not None and base_bpm_ref is not None and v_open > 0.5 and _pv > 0.5)
+                    else b_loc_ref
+                )
+                if (0.46 <= (b_est_q / max(1.0, b_loc_ref)) <= 0.54 or 0.42 <= (b_est_q / max(1.0, b_oct_ref)) <= 0.58) and (b_est_q * 2.0 <= 640.0):
                     b_est_q *= 2.0
-                elif 1.85 <= (b_est_q / max(1.0, b_loc_ref)) <= 2.15 and (b_est_q * 0.5 >= 15.0):
+                elif (1.85 <= (b_est_q / max(1.0, b_loc_ref)) <= 2.15 or 1.72 <= (b_est_q / max(1.0, b_oct_ref)) <= 2.35) and (b_est_q * 0.5 >= 15.0):
                     b_est_q *= 0.5
                 off_c, med_c, p90_c = _eval_cand_bpm(b_est_q)
                 if p90_c <= 2.8 and med_c <= 1.2 and p90_c <= 0.50 * p90_cur:
@@ -2426,7 +2488,15 @@ def _recover_corrupted_plateaus(
                 bridge_segs = [{"start_ms": t_br, "start_m": m_br, "bpm": b_br, "is_bridge": True}]
             t_start_new = t_br + (dm_br * 240000.0) / b_br
 
-        after_orig_idxs = [si for si, s in enumerate(segs) if s["start_ms"] > pe_ms - 80.0]
+        last_pt_rec = float(parsed_notes[p_idx_list[-1]]["time_ms"])
+        after_orig_idxs = [
+            si for si, s in enumerate(segs)
+            if s["start_ms"] > pe_ms - 80.0
+            or (
+                s["start_ms"] > max(t_start_new + 400.0, last_pt_rec - 15.0)
+                and (float(segs[si + 1]["start_ms"]) if si + 1 < len(segs) else 1e12) > pe_ms + 300.0
+            )
+        ]
         after = [dict(segs[si]) for si in after_orig_idxs]
         exit_bridge: List[Dict[str, Any]] = []
         # Prefer preserving downstream barline-aligned `start_m` via a smooth exit bridge (zero shift
@@ -2691,7 +2761,7 @@ def _enforce_continuous_soflan_clock(
             if not (15.0 <= b_br <= 680.0):
                 continue
             n_in = sum(1 for rn in parsed_notes if (t_br + 12.0) < float(rn["time_ms"]) < (float(cur["start_ms"]) - 12.0))
-            cand = (1 if n_in > 0 else 0, abs(b_br - b_mid), dm_br, m_br, t_br, b_br)
+            cand = (n_in, abs(b_br - b_mid), dm_br, m_br, t_br, b_br)
             if best_br is None or cand[:2] < best_br[:2]:
                 best_br = cand
 
@@ -2726,6 +2796,130 @@ def _enforce_continuous_soflan_clock(
         for s in out[1:]
     ]
     return out, out_changes, new_locked, True
+
+
+def _collapse_micro_transition_steps(
+    soflan_segs: List[Dict[str, Any]],
+    parsed_notes: List[Dict[str, Any]],
+    barline_locked_segs: set,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], set, bool]:
+    """
+    Collapse isolated <=0.55-measure monotonic micro-transition chips wedged between two
+    long flat plateaus (>=1.55m each) into a single duration-conserving step boundary.
+    Never touches real continuous ramps (whose adjacent steps are <=1.55m apart), bridges,
+    or non-monotonic dips/peaks, and fails closed if local note residuals would degrade.
+    """
+    if len(soflan_segs) < 3:
+        return soflan_segs, [], barline_locked_segs, False
+
+    segs = [dict(s) for s in soflan_segs]
+    locked = set(barline_locked_segs)
+    modified = False
+
+    def _local_note_err(t_lo: float, t_hi: float, s_a: Dict[str, Any], s_b: Optional[Dict[str, Any]], s_c: Optional[Dict[str, Any]]) -> Tuple[float, float]:
+        sub_segs = [s for s in (s_a, s_b, s_c) if s is not None]
+        errs = []
+        for rn in parsed_notes:
+            tn = float(rn["time_ms"])
+            if not (t_lo <= tn <= t_hi):
+                continue
+            ch = sub_segs[0]
+            for ss in sub_segs:
+                if tn >= float(ss["start_ms"]) - 1e-3:
+                    ch = ss
+                else:
+                    break
+            mpm = 240000.0 / max(1.0, float(ch["bpm"]))
+            ma = float(ch["start_m"]) + (tn - float(ch["start_ms"])) / mpm
+            e16 = abs((((ma * 16.0 + 0.5) % 1.0) - 0.5) * (mpm / 16.0))
+            e24 = abs((((ma * 24.0 + 0.5) % 1.0) - 0.5) * (mpm / 24.0))
+            errs.append(min(e16, e24))
+        if not errs:
+            return 0.0, 0.0
+        return float(np.percentile(errs, 90)), float(np.max(errs))
+
+    i = 1
+    while i < len(segs) - 1:
+        sL = segs[i - 1]
+        sC = segs[i]
+        sR = segs[i + 1]
+        if sL.get("is_bridge") or sC.get("is_bridge") or sR.get("is_bridge"):
+            i += 1
+            continue
+        mL, m0, m1 = float(sL["start_m"]), float(sC["start_m"]), float(sR["start_m"])
+        dmL = m0 - mL
+        dmC = m1 - m0
+        dmR = (float(segs[i + 2]["start_m"]) - m1) if (i + 2 < len(segs)) else 99.0
+        # Require BOTH neighbors to be sustained flat plateaus (>1.55m, so never inside a real ramp!)
+        # and the middle segment to be a tiny <=0.55m monotonic transition chip.
+        if dmL < 1.55 or dmR < 1.55 or dmC <= 1e-4 or dmC > 0.55:
+            i += 1
+            continue
+        bL, bC, bR = float(sL["bpm"]), float(sC["bpm"]), float(sR["bpm"])
+        if abs(bR - bL) < 3.0 or not (min(bL, bR) + 0.1 < bC < max(bL, bR) - 0.1):
+            i += 1
+            continue
+
+        tL, t0, t1 = float(sL["start_ms"]), float(sC["start_ms"]), float(sR["start_ms"])
+        s_L = 240000.0 / bL
+        s_C = 240000.0 / bC
+        s_R = 240000.0 / bR
+        a_exact = dmC * (s_C - s_R) / (s_L - s_R)
+        m_exact = m0 + a_exact
+        # Snap split boundary inside [m0, m1] to nearest 1/8-measure (preferring 1/4-measure if close)
+        q4 = min(m1, max(m0, round(m_exact * 4.0) / 4.0))
+        q8 = min(m1, max(m0, round(m_exact * 8.0) / 8.0))
+        m_q = q4 if abs(m_exact - q4) <= 0.025 else q8
+        dt_new = (m_q - m0) * s_L + (m1 - m_q) * s_R
+        dt_old = t1 - t0
+        if abs(dt_new - dt_old) > 4.0:
+            i += 1
+            continue
+
+        dmL_new = m_q - mL
+        t_split_tgt = t1 - (m1 - m_q) * s_R
+        dtL_new = t_split_tgt - tL
+        if dmL_new < 1.0 or dtL_new <= 60.0:
+            i += 1
+            continue
+        bL_new = round((dmL_new * 240000.0) / dtL_new, 2)
+        if abs(bL_new - bL) > 0.6 or not (15.0 <= bL_new <= 680.0):
+            i += 1
+            continue
+        t_split_act = tL + dmL_new * (240000.0 / bL_new)
+        t1_pred = t_split_act + (m1 - m_q) * s_R
+        if abs(t1_pred - t1) > 0.5:
+            i += 1
+            continue
+
+        sL_new = {**sL, "bpm": bL_new}
+        sR_new = {**sR, "start_m": round(m_q, 4), "start_ms": t_split_act}
+        p90_b, max_b = _local_note_err(tL - 10.0, t1 + 15.0, sL, sC, sR)
+        p90_a, max_a = _local_note_err(tL - 10.0, t1 + 15.0, sL_new, sR_new, None)
+        if p90_a > max(4.0, p90_b + 1.0) or max_a > max(8.5, max_b + 2.5):
+            i += 1
+            continue
+
+        segs[i - 1] = sL_new
+        segs[i + 1] = sR_new
+        segs.pop(i)
+        locked = {idx if idx < i else idx - 1 for idx in locked if idx != i}
+        modified = True
+        # Stay at current `i` to inspect next segment cleanly
+
+    if not modified:
+        return soflan_segs, [], barline_locked_segs, False
+
+    out_changes = [
+        {
+            "measure": round(float(s["start_m"]), 4),
+            "bpm": round(float(s["bpm"]), 2),
+            **({"is_bridge": True} if s.get("is_bridge") else {}),
+            **({"is_ramp_step": True} if s.get("is_ramp_step") else {}),
+        }
+        for s in segs[1:]
+    ]
+    return segs, out_changes, locked, True
 
 
 def extract_chart_from_video(
@@ -2881,6 +3075,8 @@ def extract_chart_from_video(
                 kymo_gap[k].append(cv2.reduce(fr_2d[:, ax:bx, :], 1, cv2.REDUCE_AVG, dtype=cv2.CV_32F).reshape(n_full, ch_ds, 3))
     finally:
         proc.stdout.close()
+        if proc.stderr is not None:
+            proc.stderr.close()
         proc.wait()
 
     if not kymo_main["1"]:
@@ -3020,14 +3216,25 @@ def extract_chart_from_video(
         lane_bgs[k] = bg
         arr_u = arr[:, :y_trim_hi, :]
         bg_u = bg[:y_trim_hi, :]
-        delta_u = arr_u - bg_u[None, :, :]
-        drift_u = _smooth_bga_drift(delta_u)
-        delta_u_adj = delta_u - drift_u
-        diff = np.max(np.abs(delta_u_adj), axis=2)
+        if has_translucent_bga:
+            delta_u = arr_u - bg_u[None, :, :]
+            drift_u = _smooth_bga_drift(delta_u)
+            delta_u_adj = delta_u - drift_u
+            diff = _max_abs_diff_3c(delta_u_adj, np.zeros_like(bg_u))
+            luma_d = delta_u_adj.mean(axis=2)
+        else:
+            c0_u, c1_u, c2_u = cv2.split(arr_u)
+            d0_u = c0_u - bg_u[None, :, 0]
+            d1_u = c1_u - bg_u[None, :, 1]
+            d2_u = c2_u - bg_u[None, :, 2]
+            luma_d = (d0_u + d1_u + d2_u) * (1.0 / 3.0)
+            np.abs(d0_u, out=d0_u)
+            np.abs(d1_u, out=d1_u)
+            np.abs(d2_u, out=d2_u)
+            diff = cv2.max(cv2.max(d0_u, d1_u), d2_u)
         frac_diff_all += (diff > 45.0).mean(axis=1) / float(main_count)
         near_bg_all += (diff < 18.0).mean(axis=1) / float(main_count)
         # During gameplay, notes are brighter than dark gear bg; result/fade/menu makes bg pixels darker!
-        luma_d = delta_u_adj.mean(axis=2)
         dark_diff_all += (luma_d < -15.0).mean(axis=1) / float(main_count)
         # Track vivid green Side (SL+SR) or crimson/magenta 8B Trigger (TL+TR) full-screen long-note walls
         # so multi-second ending/mid-song walls are never mistaken for loading/result screens!
@@ -3106,34 +3313,75 @@ def extract_chart_from_video(
     #   2) Normalize contrast headroom `thr_y = clip((255 - bg_max) * 0.30, 32, 55)` on bright gears so
     #      alpha-blended note edges trigger at a consistent sub-pixel position (exact 1.0x on dark gears!).
     def _compute_lane_contrast(arr_in: np.ndarray, bg_in: np.ndarray) -> np.ndarray:
-        delta_arr = arr_in - bg_in[None, :, :]
-        drift = _smooth_bga_drift(delta_arr)
-        if np.any(drift):
-            # Subtract ONLY positive bright BGA bleed (clamping negative dips to 0 so dark BGA troughs
-            # never artificially inflate dim translucent BGA stripes above the note threshold!)
-            delta_arr = delta_arr - np.maximum(0.0, drift)
-        diff_raw = np.max(np.abs(delta_arr), axis=2)
         bg_max = np.max(bg_in, axis=1)[None, :]
-        if float(np.median(bg_max[0, :y_trim_hi])) >= 55.0:
-            pos_diff = np.max(np.maximum(0.0, delta_arr), axis=2)
-            arr_max = np.max(arr_in, axis=2)
-            arr_sat = arr_max - np.min(arr_in, axis=2)
-            is_dark_shadow = (pos_diff < 20.0) & (arr_sat < 40.0) & (arr_max < bg_max - 20.0)
+        is_bright = float(np.median(bg_max[0, :y_trim_hi])) >= 55.0
+        c0, c1, c2 = cv2.split(arr_in)
+        d0 = c0 - bg_in[None, :, 0]
+        d1 = c1 - bg_in[None, :, 1]
+        d2 = c2 - bg_in[None, :, 2]
+        if has_translucent_bga:
+            delta_arr = np.stack((d0, d1, d2), axis=2)
+            drift = _smooth_bga_drift(delta_arr)
+            if np.any(drift):
+                # Subtract ONLY positive bright BGA bleed (clamping negative dips to 0 so dark BGA troughs
+                # never artificially inflate dim translucent BGA stripes above the note threshold!)
+                pos_dr = np.maximum(0.0, drift)
+                d0 -= pos_dr[:, :, 0]
+                d1 -= pos_dr[:, :, 1]
+                d2 -= pos_dr[:, :, 2]
+        if is_bright:
+            pos_diff = cv2.max(cv2.max(d0, d1), d2)
+            np.maximum(pos_diff, 0.0, out=pos_diff)
+            np.abs(d0, out=d0)
+            np.abs(d1, out=d1)
+            np.abs(d2, out=d2)
+            diff_raw = cv2.max(cv2.max(d0, d1), d2)
+            arr_max = cv2.max(cv2.max(c0, c1), c2)
+            arr_min = cv2.min(cv2.min(c0, c1), c2)
+            is_dark_shadow = (pos_diff < 20.0) & ((arr_max - arr_min) < 40.0) & (arr_max < (bg_max - 20.0))
             diff_clean = np.where(is_dark_shadow, pos_diff, diff_raw)
             thr_y = np.clip((255.0 - bg_max) * 0.30, 32.0, 55.0)
-            return diff_clean * (55.0 / thr_y)
-        return diff_raw
+            diff_clean *= (55.0 / thr_y)
+            return diff_clean
+        np.abs(d0, out=d0)
+        np.abs(d1, out=d1)
+        np.abs(d2, out=d2)
+        return cv2.max(cv2.max(d0, d1), d2)
 
     def _compute_lane_contrast_u8(arr_u8: np.ndarray, bg_f32: np.ndarray) -> np.ndarray:
-        bg_max = np.max(bg_f32, axis=1)
-        if has_translucent_bga or float(np.median(bg_max[:y_trim_hi])) >= 55.0:
+        if has_translucent_bga:
             return _compute_lane_contrast(arr_u8.astype(np.float32), bg_f32)
+        bg_max = np.max(bg_f32, axis=1)[None, :]
+        if float(np.median(bg_max[0, :y_trim_hi])) >= 55.0:
+            c0, c1, c2 = cv2.split(arr_u8)
+            arr_max_u8 = cv2.max(cv2.max(c0, c1), c2)
+            arr_min_u8 = cv2.min(cv2.min(c0, c1), c2)
+            sat_low = (arr_max_u8 - arr_min_u8) < 40
+            d0 = c0.astype(np.float32)
+            d0 -= bg_f32[None, :, 0]
+            d1 = c1.astype(np.float32)
+            d1 -= bg_f32[None, :, 1]
+            d2 = c2.astype(np.float32)
+            d2 -= bg_f32[None, :, 2]
+            pos_diff = cv2.max(cv2.max(d0, d1), d2)
+            np.maximum(pos_diff, 0.0, out=pos_diff)
+            np.abs(d0, out=d0)
+            np.abs(d1, out=d1)
+            np.abs(d2, out=d2)
+            diff_raw = cv2.max(cv2.max(d0, d1), d2)
+            is_dark_shadow = (pos_diff < 20.0) & sat_low & (arr_max_u8 < (bg_max - 20.0))
+            diff_clean = np.where(is_dark_shadow, pos_diff, diff_raw)
+            thr_y = np.clip((255.0 - bg_max) * 0.30, 32.0, 55.0)
+            diff_clean *= (55.0 / thr_y)
+            return diff_clean
         bg_u8 = np.clip(np.rint(bg_f32), 0, 255).astype(np.uint8)
         d3 = cv2.absdiff(arr_u8, np.broadcast_to(bg_u8[None, :, :], arr_u8.shape))
-        return np.maximum(np.maximum(d3[:, :, 0], d3[:, :, 1]), d3[:, :, 2]).astype(np.float32)
+        c0, c1, c2 = cv2.split(d3)
+        return cv2.max(cv2.max(c0, c1), c2).astype(np.float32)
 
     diffs_main: Dict[str, np.ndarray] = {}
     diffs_sub_peak_raw: Dict[str, np.ndarray] = {}
+    sub_bgs: Dict[Tuple[str, int], np.ndarray] = {}
     for k in lane_keys:
         arr = lanes_arr[k]
         bg = np.median(arr[bg_slice_idx], axis=0)
@@ -3144,6 +3392,7 @@ def extract_chart_from_video(
             for si in (0, 1, 2):
                 arr_s = lanes_sub_arr[(k, si)]
                 bg_s = np.median(arr_s[bg_slice_idx], axis=0).astype(np.float32)
+                sub_bgs[(k, si)] = bg_s
                 np.maximum(peak_s, _compute_lane_contrast_u8(arr_s, bg_s), out=peak_s)
             diffs_sub_peak_raw[k] = peak_s
     # Keep untouched full-lane contrast strictly for barline extraction & bottom-fx surge detection
@@ -3172,7 +3421,7 @@ def extract_chart_from_video(
     for side_key, side_name in [("L", "SL"), ("R", "SR")]:
         arr = gaps_arr[side_key]
         bg = np.median(arr[bg_slice_idx], axis=0)
-        diff = np.max(np.abs(arr - bg[None, :, :]), axis=2)
+        diff = _max_abs_diff_3c(arr, bg)
         b_c, g_c, r_c = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
         gap_cache[side_key] = (diff, b_c, g_c, r_c, bg)
         if detect_side:
@@ -3183,7 +3432,7 @@ def extract_chart_from_video(
                 span_s = ("1", "2", "3") if side_key == "L" else ("4", "5", "6")
                 arr2_s = gaps_arr[alt_key_s]
                 bg2_s = np.median(arr2_s[bg_slice_idx], axis=0)
-                diff2_s = np.max(np.abs(arr2_s - bg2_s[None, :, :]), axis=2)
+                diff2_s = _max_abs_diff_3c(arr2_s, bg2_s)
                 b2_s, g2_s, r2_s = arr2_s[:, :, 0], arr2_s[:, :, 1], arr2_s[:, :, 2]
                 is_red2 = (r2_s > 125.0) & (g2_s < 115.0) & ((r2_s - g2_s) > 60.0) & ((r2_s - b2_s) > 15.0)
                 ms2 = (diff2_s > 45.0) & (g2_s > b2_s + 8.0) & (b2_s >= 0.42 * g2_s) & ((g2_s - r2_s) > 65.0) & (r2_s < 105.0) & (~is_red2)
@@ -3349,7 +3598,7 @@ def extract_chart_from_video(
             if alt_key in gaps_arr:
                 arr2 = gaps_arr[alt_key]
                 bg2 = np.median(arr2[bg_slice_idx], axis=0)
-                diff2 = np.max(np.abs(arr2 - bg2[None, :, :]), axis=2)
+                diff2 = _max_abs_diff_3c(arr2, bg2)
                 b2, g2, r2 = arr2[:, :, 0], arr2[:, :, 1], arr2[:, :, 2]
                 mt2 = (
                     (diff2 > 45.0)
@@ -3452,40 +3701,84 @@ def extract_chart_from_video(
             & (g_c < 0.20 * r_c)
             & lane_trig_cov[k]
         )
-        diff_sub_clean = np.zeros((T, Y), dtype=np.float32)
         s_cov_k = lane_side_cov[k]
         has_s_cov = bool(np.any(s_cov_k))
         t_cov_k = lane_trig_cov[k]
         has_t_cov = bool(mode == "8B" and np.any(t_cov_k))
-        for si in (0, 1, 2):
-            arr_s = lanes_sub_arr.pop((k, si))
-            bg_s = np.median(arr_s[bg_slice_idx], axis=0).astype(np.float32)
-            ds_k = _compute_lane_contrast_u8(arr_s, bg_s)
-            if has_s_cov:
-                px_s = arr_s[s_cov_k].astype(np.float32)
-                bs, gs, rs = px_s[:, 0], px_s[:, 1], px_s[:, 2]
-                is_gs = (gs > 145.0) & (gs > bs + 8.0) & (bs >= 0.42 * gs) & (rs < 100.0) & ((gs - rs) > 75.0)
-                if np.any(is_gs):
-                    sub_v = ds_k[s_cov_k]
-                    sub_v[is_gs] = 0.0
-                    ds_k[s_cov_k] = sub_v
-            if has_t_cov:
-                px_t = arr_s[t_cov_k].astype(np.float32)
-                bt, gt, rt = px_t[:, 0], px_t[:, 1], px_t[:, 2]
-                is_rs = (
-                    (rt > 115.0)
-                    & (gt < 115.0)
-                    & ((rt - gt) > 55.0)
-                    & ((rt - bt) > 30.0)
-                    & (bt >= 0.16 * rt)
-                    & ((bt - gt) >= 28.0)
-                    & (gt < 0.20 * rt)
-                )
-                if np.any(is_rs):
-                    sub_v = ds_k[t_cov_k]
-                    sub_v[is_rs] = 0.0
-                    ds_k[t_cov_k] = sub_v
-            np.maximum(diff_sub_clean, ds_k, out=diff_sub_clean)
+        if k in diffs_sub_peak_raw and not has_s_cov and not has_t_cov:
+            # Zero Side/Trigger overlap on this lane -> Pass-1 sub-strip peak is 100% bit-identical!
+            diff_sub_clean = diffs_sub_peak_raw[k]
+            for si in (0, 1, 2):
+                lanes_sub_arr.pop((k, si), None)
+        elif k in diffs_sub_peak_raw:
+            # Recompute sub-strip contrast strictly on frames overlapping Side/Trigger (~1% of frames)
+            ov_k = (s_cov_k | t_cov_k) if (has_s_cov and has_t_cov) else (s_cov_k if has_s_cov else t_cov_k)
+            ov_t = np.any(ov_k, axis=1)
+            diff_sub_clean = diffs_sub_peak_raw[k].copy()
+            s_ov = s_cov_k[ov_t] if has_s_cov else None
+            t_ov = t_cov_k[ov_t] if has_t_cov else None
+            ov_peak = np.zeros((int(ov_t.sum()), Y), dtype=np.float32)
+            for si in (0, 1, 2):
+                arr_s = lanes_sub_arr.pop((k, si))
+                arr_s_ov = arr_s[ov_t]
+                ds_ov = _compute_lane_contrast_u8(arr_s_ov, sub_bgs[(k, si)])
+                if s_ov is not None:
+                    px_s = arr_s_ov[s_ov].astype(np.float32)
+                    bs, gs, rs = px_s[:, 0], px_s[:, 1], px_s[:, 2]
+                    is_gs = (gs > 145.0) & (gs > bs + 8.0) & (bs >= 0.42 * gs) & (rs < 100.0) & ((gs - rs) > 75.0)
+                    if np.any(is_gs):
+                        sub_v = ds_ov[s_ov]
+                        sub_v[is_gs] = 0.0
+                        ds_ov[s_ov] = sub_v
+                if t_ov is not None:
+                    px_t = arr_s_ov[t_ov].astype(np.float32)
+                    bt, gt, rt = px_t[:, 0], px_t[:, 1], px_t[:, 2]
+                    is_rs = (
+                        (rt > 115.0)
+                        & (gt < 115.0)
+                        & ((rt - gt) > 55.0)
+                        & ((rt - bt) > 30.0)
+                        & (bt >= 0.16 * rt)
+                        & ((bt - gt) >= 28.0)
+                        & (gt < 0.20 * rt)
+                    )
+                    if np.any(is_rs):
+                        sub_v = ds_ov[t_ov]
+                        sub_v[is_rs] = 0.0
+                        ds_ov[t_ov] = sub_v
+                np.maximum(ov_peak, ds_ov, out=ov_peak)
+            diff_sub_clean[ov_t] = ov_peak
+        else:
+            diff_sub_clean = np.zeros((T, Y), dtype=np.float32)
+            for si in (0, 1, 2):
+                arr_s = lanes_sub_arr.pop((k, si))
+                bg_s = np.median(arr_s[bg_slice_idx], axis=0).astype(np.float32)
+                ds_k = _compute_lane_contrast_u8(arr_s, bg_s)
+                if has_s_cov:
+                    px_s = arr_s[s_cov_k].astype(np.float32)
+                    bs, gs, rs = px_s[:, 0], px_s[:, 1], px_s[:, 2]
+                    is_gs = (gs > 145.0) & (gs > bs + 8.0) & (bs >= 0.42 * gs) & (rs < 100.0) & ((gs - rs) > 75.0)
+                    if np.any(is_gs):
+                        sub_v = ds_k[s_cov_k]
+                        sub_v[is_gs] = 0.0
+                        ds_k[s_cov_k] = sub_v
+                if has_t_cov:
+                    px_t = arr_s[t_cov_k].astype(np.float32)
+                    bt, gt, rt = px_t[:, 0], px_t[:, 1], px_t[:, 2]
+                    is_rs = (
+                        (rt > 115.0)
+                        & (gt < 115.0)
+                        & ((rt - gt) > 55.0)
+                        & ((rt - bt) > 30.0)
+                        & (bt >= 0.16 * rt)
+                        & ((bt - gt) >= 28.0)
+                        & (gt < 0.20 * rt)
+                    )
+                    if np.any(is_rs):
+                        sub_v = ds_k[t_cov_k]
+                        sub_v[is_rs] = 0.0
+                        ds_k[t_cov_k] = sub_v
+                np.maximum(diff_sub_clean, ds_k, out=diff_sub_clean)
         diff_full_clean = np.where(is_green_side | is_red_trig, 0.0, diff)
         diff_comb = np.maximum(diff_full_clean, diff_sub_clean * 0.85)
         m_k = diff_comb > 55.0
@@ -3716,7 +4009,7 @@ def extract_chart_from_video(
                         if 0.20 * v_nom <= dy <= 2.6 * v_nom * dt:
                             cands.append(dy)
         if cands:
-            med_dy = float(np.median(cands))
+            med_dy = _fast_median_small(cands)
             frame_dy[t] = med_dy
             if len(cands) >= 2 or (dt <= 3 and abs(med_dy - v_nom * dt) <= 0.35 * v_nom * dt):
                 has_measured_dy[t] = True
@@ -3811,15 +4104,19 @@ def extract_chart_from_video(
                     if 0.22 * v_global <= dy <= 3.5 * v_global:
                         dys_f.append(dy)
         if dys_f:
-            arr_d = np.array(dys_f, dtype=np.float64)
             best_c = 0
             best_v = np.nan
             dy_tol = max(1.0, Y * (2.0 / 560.0))
-            for v_c in arr_d:
-                in_c = arr_d[np.abs(arr_d - v_c) <= dy_tol]
-                if len(in_c) > best_c:
-                    best_c = len(in_c)
-                    best_v = float(np.median(in_c))
+            if len(dys_f) == 1:
+                best_c = 1
+                best_v = float(dys_f[0])
+            else:
+                for v_c in dys_f:
+                    in_c = [x for x in dys_f if abs(x - v_c) <= dy_tol]
+                    lc = len(in_c)
+                    if lc > best_c:
+                        best_c = lc
+                        best_v = _fast_median_small(in_c)
             if best_c >= 2 or (best_c == 1 and abs(best_v - v_global) < (0.35 if fx_clip_active else 0.75) * v_global):
                 dy_exact[t] = best_v
 
@@ -4995,8 +5292,8 @@ def extract_chart_from_video(
                                     q_ts_all, ramp_refined = _refine_ramp_knots_with_notes(
                                         q_ts_all,
                                         parsed_notes,
-                                        max(15.0, 0.65 * min(b_prev_r, b_next_r)),
-                                        min(640.0, 1.35 * max(b_prev_r, b_next_r)),
+                                        max(15.0, 0.94 * min(b_prev_r, b_next_r)),
+                                        min(640.0, 1.06 * max(b_prev_r, b_next_r)),
                                     )
                                     q_ts_all = _project_monotonic_ramp_knots(q_ts_all, b_prev_r, b_next_r, parsed_notes)
                                     curv_thr_r5 = 1.8 if ramp_refined else 3.5
@@ -5220,6 +5517,15 @@ def extract_chart_from_video(
         )
         if cont_mod:
             detected_bpm_changes = cont_changes
+            eff_bpm = float(soflan_segs[0]["bpm"])
+            eff_offset = float(soflan_segs[0]["start_ms"])
+
+        # Clean isolated <=0.55m monotonic transition chips between long flat plateaus (0.00ms drift)
+        soflan_segs, chip_changes, barline_locked_segs, chip_mod = _collapse_micro_transition_steps(
+            soflan_segs, parsed_notes, barline_locked_segs
+        )
+        if chip_mod:
+            detected_bpm_changes = chip_changes
             eff_bpm = float(soflan_segs[0]["bpm"])
             eff_offset = float(soflan_segs[0]["start_ms"])
 

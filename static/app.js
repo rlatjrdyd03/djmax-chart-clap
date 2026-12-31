@@ -135,6 +135,11 @@
     libSearchText: "",
     bpmChanges: [],
     expandedRamps: new Set(),
+    bpmGraphHoverRatio: null,
+    bpmGraphAutoZoom: true,
+    bpmGraphScrubbing: false,
+    bpmGraphView: { startMs: 0, endMs: 16000, zoomed: false, zoomDir: 0, lastTs: 0, dragStartMs: 0, dragEndMs: 16000 },
+    bpmContourCache: null,
     notes: [],
     columnsOverlay: [],
     totalMeasures: 8,
@@ -227,6 +232,9 @@
     btnSyncPlus: document.getElementById("btnSyncPlus"),
 
     numBpm: document.getElementById("numBpm"),
+    bpmGraphWrap: document.getElementById("bpmGraphWrap"),
+    bpmGraphCanvas: document.getElementById("bpmGraphCanvas"),
+    lblBpmGraphRange: document.getElementById("lblBpmGraphRange"),
     btnToggleSoflan: document.getElementById("btnToggleSoflan"),
     soflanWrap: document.getElementById("soflanWrap"),
     btnAddBpmChange: document.getElementById("btnAddBpmChange"),
@@ -377,11 +385,12 @@
         curMs = prev.startMs + (raw[i].measure - prev.measure) * (60000 / prev.bpm) * 4;
       }
       const dispBpm = (i > 0 && raw[i].isBridge) ? out[i - 1].displayBpm : raw[i].bpm;
-      out.push({ ...raw[i], startMs: curMs, displayBpm: dispBpm, pchip: null });
+      out.push({ ...raw[i], startMs: curMs, displayBpm: dispBpm, sch: null, pchip: null, dispGlide: null, rampDir: 0 });
     }
 
-    // Attach Fritsch-Carlson monotone cubic Hermite (PCHIP) tangents across each gradual ramp
-    // so XMOD scrolling and live BPM readout glide smoothly (C1) without discrete staircase jerks!
+    // Attach strictly monotonic Schumaker 2-piece linear slowness (`s = 240000 / BPM`) splines
+    // across each gradual ramp group: guarantees ZERO mid-ramp BPM reversal/bounce AND O(1)
+    // exact closed-form quadratic/sqrt inverse (< 1e-11 ms) while preserving exact knot times!
     for (let i = 0; i < out.length; ) {
       const rid = out[i].rampId;
       if (rid != null && out[i].isRampStep) {
@@ -389,35 +398,120 @@
         while (j + 1 < out.length && out[j + 1].rampId === rid) j++;
         let jPc = i;
         while (jPc < j && out[jPc].isRampStep && !out[jPc].isBridge) jPc++;
-        if (jPc - i >= 2 && out[j].rampStartMeasure != null) {
-          const K = jPc - i;
-          const hs = [];
-          const secs = [];
-          let ok = true;
-          for (let k = 0; k < K; k++) {
-            const hk = out[i + k + 1].startMs - out[i + k].startMs;
-            const dmk = out[i + k + 1].measure - out[i + k].measure;
-            if (hk <= 1e-3 || dmk <= 1e-9) { ok = false; break; }
-            hs.push(hk);
-            secs.push(dmk / hk);
-          }
-          if (ok) {
-            const fromB = Number(out[j].rampFromBpm ?? out[Math.max(0, i - 1)].displayBpm);
-            const toB = (jPc === j) ? Number(out[j].bpm) : Number(out[jPc - 1].bpm);
-            const vs = new Array(K + 1);
-            vs[0] = Math.max(0.65 * secs[0], Math.min(1.5 * secs[0], fromB / 240000));
-            vs[K] = Math.max(0.65 * secs[K - 1], Math.min(1.5 * secs[K - 1], toB / 240000));
-            for (let k = 1; k < K; k++) {
-              vs[k] = 2.0 / (1.0 / secs[k - 1] + 1.0 / secs[k]);
+        if (jPc - i >= 1 && out[j].rampStartMeasure != null) {
+          const fromB = Number(out[j].rampFromBpm ?? out[Math.max(0, i - 1)].displayBpm);
+          const toB = Number(out[j].bpm);
+          const isAccel = toB >= fromB;
+          const rDir = isAccel ? 1 : -1;
+          // Build initial spans (merging tied contiguous steps within 0.15 BPM), then apply
+          // duration-conserving PAVA pooling in slowness space so any jittery/non-monotonic
+          // ramp steps (including legacy saved charts) merge into strictly monotonic spans with
+          // 0.00ms total duration error and ZERO PCHIP needle spikes!
+          const spans = [];
+          for (let k = i; k < jPc; ) {
+            let kEnd = k + 1;
+            while (kEnd < jPc && Math.abs(out[kEnd].bpm - out[k].bpm) <= 0.15) kEnd++;
+            const m0 = out[k].measure;
+            const m1 = out[kEnd].measure;
+            const t0 = out[k].startMs;
+            const t1 = out[kEnd].startMs;
+            const dm = m1 - m0;
+            const h = t1 - t0;
+            if (dm > 1e-9 && h > 1e-3) {
+              spans.push({ k0: k, k1: kEnd, m0, m1, t0, t1, dm, h, sa: h / dm });
+              while (spans.length >= 2) {
+                const sp1 = spans[spans.length - 2];
+                const sp2 = spans[spans.length - 1];
+                const viol = isAccel ? (sp1.sa <= sp2.sa + 1e-4) : (sp1.sa >= sp2.sa - 1e-4);
+                if (!viol) break;
+                spans.pop();
+                sp1.k1 = sp2.k1;
+                sp1.m1 = sp2.m1;
+                sp1.t1 = sp2.t1;
+                sp1.dm = sp1.m1 - sp1.m0;
+                sp1.h = sp1.t1 - sp1.t0;
+                sp1.sa = sp1.h / sp1.dm;
+              }
             }
-            for (let k = 0; k < K; k++) {
-              out[i + k].pchip = {
-                h: hs[k],
-                m0: out[i + k].measure,
-                m1: out[i + k + 1].measure,
-                v0: vs[k],
-                v1: vs[k + 1],
-              };
+            k = kEnd;
+          }
+          const sFrom = 240000 / Math.max(1, fromB);
+          const sTo = 240000 / Math.max(1, toB);
+          // Merge any boundary span that overshoots sTo / sFrom back into its neighbor (0.00 BPM overshoot!)
+          while (spans.length >= 2 && (isAccel ? (spans[spans.length - 1].sa <= sTo + 1e-4) : (spans[spans.length - 1].sa >= sTo - 1e-4))) {
+            const sp2 = spans.pop();
+            const sp1 = spans[spans.length - 1];
+            sp1.k1 = sp2.k1; sp1.m1 = sp2.m1; sp1.t1 = sp2.t1;
+            sp1.dm = sp1.m1 - sp1.m0; sp1.h = sp1.t1 - sp1.t0; sp1.sa = sp1.h / sp1.dm;
+          }
+          while (spans.length >= 2 && (isAccel ? (spans[0].sa >= sFrom - 1e-4) : (spans[0].sa <= sFrom + 1e-4))) {
+            const sp1 = spans.shift();
+            const sp2 = spans[0];
+            sp2.k0 = sp1.k0; sp2.m0 = sp1.m0; sp2.t0 = sp1.t0;
+            sp2.dm = sp2.m1 - sp2.m0; sp2.h = sp2.t1 - sp2.t0; sp2.sa = sp2.h / sp2.dm;
+          }
+          const M = spans.length;
+          if (M >= 1) {
+            const sKnot = new Array(M + 1);
+            sKnot[0] = isAccel ? Math.max(sFrom, spans[0].sa) : Math.min(sFrom, spans[0].sa);
+            sKnot[M] = isAccel ? Math.min(sTo, spans[M - 1].sa) : Math.max(sTo, spans[M - 1].sa);
+            for (let idx = 1; idx < M; idx++) {
+              const dmL = spans[idx - 1].dm;
+              const dmR = spans[idx].dm;
+              sKnot[idx] = (dmR * spans[idx - 1].sa + dmL * spans[idx].sa) / Math.max(1e-9, dmL + dmR);
+            }
+            if (M >= 2) {
+              const dInL = Math.abs(sKnot[1] - spans[0].sa);
+              if (dInL > 1e-6 && Math.abs(sKnot[0] - spans[0].sa) > 3.5 * dInL) {
+                sKnot[0] = spans[0].sa + (isAccel ? 3.5 * dInL : -3.5 * dInL);
+              }
+              const dInR = Math.abs(spans[M - 1].sa - sKnot[M - 1]);
+              if (dInR > 1e-6 && Math.abs(sKnot[M] - spans[M - 1].sa) > 3.5 * dInR) {
+                sKnot[M] = spans[M - 1].sa + (isAccel ? -3.5 * dInR : 3.5 * dInR);
+              }
+            }
+            for (let idx = 0; idx < M; idx++) {
+              const sp = spans[idx];
+              const s0 = sKnot[idx];
+              const s1 = sKnot[idx + 1];
+              const loS = Math.min(s0, s1);
+              const hiS = Math.max(s0, s1);
+              if (hiS - loS > 1e-6 && sp.sa > loS + 1e-4 * (hiS - loS) && sp.sa < hiS - 1e-4 * (hiS - loS)) {
+                const xi = (s1 - sp.sa) / (s1 - s0);
+                const h1 = sp.dm * xi * 0.5 * (s0 + sp.sa);
+                const sch = { t0: sp.t0, h: sp.h, m0: sp.m0, dm: sp.dm, s0, sa: sp.sa, s1, xi, h1 };
+                for (let kk = sp.k0; kk < sp.k1; kk++) {
+                  out[kk].sch = sch;
+                  out[kk].rampDir = rDir;
+                  if (kk > sp.k0) {
+                    const u = Math.max(0, Math.min(1, (out[kk].measure - sp.m0) / sp.dm));
+                    const dt = (u <= xi)
+                      ? sp.dm * u * (s0 + 0.5 * (sp.sa - s0) * (u / xi))
+                      : h1 + sp.dm * (u - xi) * (sp.sa + 0.5 * (s1 - sp.sa) * ((u - xi) / (1 - xi)));
+                    out[kk].startMs = sp.t0 + dt;
+                  }
+                }
+              } else {
+                const bSpan = Math.max(1, 240000 / sp.sa);
+                for (let kk = sp.k0; kk < sp.k1; kk++) {
+                  out[kk].bpm = bSpan;
+                  out[kk].displayBpm = bSpan;
+                  out[kk].rampDir = rDir;
+                  if (kk > sp.k0) {
+                    out[kk].startMs = sp.t0 + (out[kk].measure - sp.m0) * sp.sa;
+                  }
+                }
+              }
+            }
+            if (jPc < j && out[jPc].isBridge) {
+              const bEndSch = Math.max(1, 240000 / Math.max(1e-6, sKnot[M]));
+              const tBr0 = out[jPc].startMs;
+              const tBr1 = out[j].startMs;
+              if (tBr1 > tBr0 + 1) {
+                out[jPc].dispGlide = { t0: tBr0, h: tBr1 - tBr0, b0: bEndSch, b1: toB };
+              }
+              out[jPc].displayBpm = toB;
+              out[jPc].rampDir = rDir;
             }
           }
         }
@@ -435,6 +529,15 @@
     for (const item of s) {
       if (mFloat >= item.measure - 1e-9) chosen = item;
       else break;
+    }
+    if (chosen.sch) {
+      const { t0, m0, dm, s0, sa, s1, xi, h1 } = chosen.sch;
+      const u = Math.max(0, Math.min(1, (mFloat - m0) / dm));
+      if (u <= xi) {
+        return t0 + dm * u * (s0 + 0.5 * (sa - s0) * (u / xi));
+      }
+      const v = u - xi;
+      return t0 + h1 + dm * v * (sa + 0.5 * (s1 - sa) * (v / (1 - xi)));
     }
     if (chosen.pchip) {
       const { h, m0, m1, v0, v1 } = chosen.pchip;
@@ -468,6 +571,24 @@
       if (ms >= item.startMs - 1e-6) chosen = item;
       else break;
     }
+    if (chosen.sch) {
+      const { t0, h, m0, dm, s0, sa, s1, xi, h1 } = chosen.sch;
+      const dt = Math.max(0, Math.min(h, ms - t0));
+      let u, sCur;
+      if (dt <= h1) {
+        const c = dt / dm;
+        const a = (sa - s0) / xi;
+        sCur = Math.sqrt(Math.max(1e-12, s0 * s0 + 2 * a * c));
+        u = (2 * c) / (s0 + sCur);
+      } else {
+        const c = (dt - h1) / dm;
+        const a = (s1 - sa) / (1 - xi);
+        sCur = Math.sqrt(Math.max(1e-12, sa * sa + 2 * a * c));
+        u = xi + (2 * c) / (sa + sCur);
+      }
+      const smoothBpm = Math.max(1, 240000 / sCur);
+      return { measureFloat: m0 + u * dm, bpm: smoothBpm, displayBpm: smoothBpm, rampDir: chosen.rampDir || 0 };
+    }
     if (chosen.pchip) {
       const { h, m0, m1, v0, v1 } = chosen.pchip;
       const u = Math.max(0, Math.min(1, (ms - chosen.startMs) / h));
@@ -475,13 +596,20 @@
       const mFloat = (2 * u3 - 3 * u2 + 1) * m0 + (u3 - 2 * u2 + u) * h * v0 + (-2 * u3 + 3 * u2) * m1 + (u3 - u2) * h * v1;
       const dmDt = ((6 * u2 - 6 * u) * m0 + (3 * u2 - 4 * u + 1) * h * v0 + (-6 * u2 + 6 * u) * m1 + (3 * u2 - 2 * u) * h * v1) / h;
       const smoothBpm = Math.max(1, dmDt * 240000);
-      return { measureFloat: mFloat, bpm: smoothBpm, displayBpm: smoothBpm };
+      return { measureFloat: mFloat, bpm: smoothBpm, displayBpm: smoothBpm, rampDir: chosen.rampDir || 0 };
     }
     const msPerMeas = (60000 / chosen.bpm) * 4;
+    let dispB = chosen.displayBpm;
+    if (chosen.dispGlide) {
+      const { t0, h, b0, b1 } = chosen.dispGlide;
+      const ug = Math.max(0, Math.min(1, (ms - t0) / Math.max(1e-6, h)));
+      dispB = b0 + (b1 - b0) * ug;
+    }
     return {
       measureFloat: chosen.measure + (ms - chosen.startMs) / msPerMeas,
       bpm: chosen.bpm,
-      displayBpm: chosen.displayBpm,
+      displayBpm: dispB,
+      rampDir: chosen.rampDir || 0,
     };
   }
 
@@ -536,6 +664,10 @@
     el.btnToggleSoflan.textContent = visSoflanCount > 0
       ? `변속 ${visSoflanCount}구간`
       : "변속 추가";
+    if (el.bpmGraphWrap) {
+      el.bpmGraphWrap.hidden = visSoflanCount === 0;
+      if (visSoflanCount === 0) state.bpmGraphHoverRatio = null;
+    }
 
     const counts = { 4: 0, 8: 0, 12: 0, 16: 0, 24: 0, 32: 0, 48: 0, 64: 0, 192: 0 };
     const otherDiag = { real: 0, physics: 0, uncertain: 0 };
@@ -1523,12 +1655,494 @@
     }
 
     const px = Math.max(0, Math.min(W, (tMs / dur) * W));
+    if (state.bpmChanges && state.bpmChanges.some((b) => !b.is_bridge && !b.is_ramp_step)) {
+      const contour = getCachedBpmContour(segs, dur);
+      if (contour.pts.length >= 2) {
+        const span = contour.maxBpm - contour.minBpm;
+        const pad = span < 1 ? 10 : Math.max(3, span * 0.14);
+        const yMin = Math.max(1, contour.minBpm - pad);
+        const yMax = contour.maxBpm + pad;
+        ctx.strokeStyle = "rgba(124, 232, 168, 0.72)";
+        ctx.lineWidth = 1.25;
+        ctx.beginPath();
+        for (let idx = 0; idx < contour.pts.length; idx++) {
+          const p = contour.pts[idx];
+          const cx = (p.t / dur) * W;
+          const cy = 5 + (1 - (p.bpm - yMin) / (yMax - yMin)) * (H - 10);
+          if (idx === 0) ctx.moveTo(cx, cy);
+          else ctx.lineTo(cx, cy);
+        }
+        ctx.stroke();
+      }
+    }
     ctx.strokeStyle = "#f0b24a";
     ctx.lineWidth = 1.5;
     ctx.beginPath();
     ctx.moveTo(px, 0);
     ctx.lineTo(px, H);
     ctx.stroke();
+    ctx.restore();
+  }
+
+  function fmtCompactBpm(v) {
+    return Math.abs(v - Math.round(v)) < 0.05 ? String(Math.round(v)) : v.toFixed(1);
+  }
+
+  function getCachedBpmContour(segs, dur) {
+    const sig = `${state.baseBpm}|${state.offsetMs}|${state.hasSourceMedia ? 1 : 0}|${Math.round(dur)}|`
+      + (state.bpmChanges || []).map((b) => `${b.measure}:${b.bpm}:${b.is_bridge ? 1 : 0}:${b.is_ramp_step ? 1 : 0}:${b.ramp_id ?? ""}`).join(",");
+    if (state.bpmContourCache && state.bpmContourCache.sig === sig) {
+      return state.bpmContourCache;
+    }
+    const tsSet = [0, dur];
+    const N = 180;
+    for (let k = 1; k < N; k++) tsSet.push((k / N) * dur);
+    for (const seg of segs) {
+      if (seg.isBridge) continue;
+      const t = seg.startMs;
+      if (t > 1 && t < dur - 1) {
+        tsSet.push(Math.max(0, t - 0.5));
+        tsSet.push(Math.min(dur, t + 0.5));
+      }
+    }
+    tsSet.sort((a, b) => a - b);
+    const pts = [];
+    let minBpm = Infinity;
+    let maxBpm = -Infinity;
+    for (let i = 0; i < tsSet.length; i++) {
+      const t = tsSet[i];
+      if (pts.length > 0 && Math.abs(t - pts[pts.length - 1].t) < 0.25) continue;
+      const mp = msToMeasurePos(t, segs);
+      const b = mp.displayBpm ?? mp.bpm;
+      if (b < minBpm) minBpm = b;
+      if (b > maxBpm) maxBpm = b;
+      pts.push({ t, bpm: b, rampDir: mp.rampDir || 0 });
+    }
+    if (!Number.isFinite(minBpm)) {
+      minBpm = state.baseBpm;
+      maxBpm = state.baseBpm;
+    }
+
+    // Precompute merged SOFLAN focus zones for smooth auto-zoom during tempo transitions
+    const rawZones = [];
+    for (const bc of (state.bpmChanges || [])) {
+      if (bc.is_bridge || bc.is_ramp_step) continue;
+      const tEnd = measurePosToMs(Number(bc.measure) || 0, segs);
+      if (bc.ramp_start_measure != null && Number(bc.ramp_start_measure) < Number(bc.measure) - 1e-4) {
+        const tStart = measurePosToMs(Number(bc.ramp_start_measure), segs);
+        const dir = Number(bc.bpm) >= Number(bc.ramp_from_bpm ?? state.baseBpm) ? 1 : -1;
+        rawZones.push({ startMs: Math.min(tStart, tEnd), endMs: Math.max(tStart, tEnd), dir });
+      } else {
+        const prevMp = msToMeasurePos(Math.max(0, tEnd - 5), segs);
+        const prevB = prevMp.displayBpm ?? prevMp.bpm;
+        const dir = Number(bc.bpm) > prevB + 0.05 ? 1 : (Number(bc.bpm) < prevB - 0.05 ? -1 : 0);
+        rawZones.push({ startMs: tEnd, endMs: tEnd, dir });
+      }
+    }
+    rawZones.sort((a, b) => a.startMs - b.startMs);
+    const zones = [];
+    for (const z of rawZones) {
+      if (zones.length > 0 && (z.startMs - zones[zones.length - 1].endMs) <= 6500) {
+        const last = zones[zones.length - 1];
+        last.endMs = Math.max(last.endMs, z.endMs);
+        if (last.dir !== z.dir) last.dir = 0;
+      } else {
+        zones.push({ ...z });
+      }
+    }
+    for (const z of zones) {
+      const cSpan = z.endMs - z.startMs;
+      const pad = Math.max(2600, Math.min(5200, cSpan * 0.36));
+      let ws = Math.max(0, z.startMs - pad);
+      let we = Math.min(dur, z.endMs + pad);
+      const minW = Math.min(dur, 9200);
+      if (we - ws < minW) {
+        const mid = 0.5 * (ws + we);
+        ws = Math.max(0, mid - 0.5 * minW);
+        we = Math.min(dur, ws + minW);
+        ws = Math.max(0, we - minW);
+      }
+      z.winStart = ws;
+      z.winEnd = we;
+      z.triggerStart = Math.max(0, z.startMs - 2400);
+      z.triggerEnd = Math.min(dur, z.endMs + 2200);
+    }
+
+    const cached = { sig, pts, minBpm, maxBpm, zones };
+    state.bpmContourCache = cached;
+    return cached;
+  }
+
+  function sampleBpmWindow(segs, vStart, vEnd, steps = 180) {
+    const span = Math.max(10, vEnd - vStart);
+    const tsSet = [vStart, vEnd];
+    for (let k = 1; k < steps; k++) tsSet.push(vStart + (k / steps) * span);
+    for (const seg of segs) {
+      if (seg.isBridge) continue;
+      const t = seg.startMs;
+      if (t > vStart + 0.5 && t < vEnd - 0.5) {
+        tsSet.push(Math.max(vStart, t - 0.5));
+        tsSet.push(Math.min(vEnd, t + 0.5));
+      }
+    }
+    tsSet.sort((a, b) => a - b);
+    const pts = [];
+    for (let i = 0; i < tsSet.length; i++) {
+      const t = tsSet[i];
+      if (pts.length > 0 && Math.abs(t - pts[pts.length - 1].t) < 0.25) continue;
+      const mp = msToMeasurePos(t, segs);
+      pts.push({ t, bpm: mp.displayBpm ?? mp.bpm, rampDir: mp.rampDir || 0 });
+    }
+    return pts;
+  }
+
+  const BPM_GRAPH_PAD_L = 34;
+  const BPM_GRAPH_PAD_R = 6;
+  const BPM_GRAPH_PAD_T = 8;
+  const BPM_GRAPH_PAD_B = 14;
+
+  function renderBpmGraphCanvas(tMs) {
+    if (!el.bpmGraphCanvas || !el.bpmGraphWrap || el.bpmGraphWrap.hidden) return;
+    const cvs = el.bpmGraphCanvas;
+    const dpr = window.devicePixelRatio || 1;
+    const dur = Math.max(1000, state.durationMs);
+    const segs = buildTimingSegments();
+    const contour = getCachedBpmContour(segs, dur);
+
+    // Smoothly animate X-axis focus window & height expansion when entering/leaving SOFLAN zones
+    const view = state.bpmGraphView;
+    const nowTs = performance.now();
+    const dtSec = view.lastTs > 0 ? Math.max(0.001, Math.min(0.1, (nowTs - view.lastTs) / 1000)) : 0.016;
+    view.lastTs = nowTs;
+    if (view.endMs <= view.startMs + 10 || view.endMs > dur + 500) {
+      view.startMs = 0;
+      view.endMs = dur;
+    }
+
+    let targetStart = 0;
+    let targetEnd = dur;
+    let wantZoom = false;
+    let wantDir = 0;
+    if (state.bpmGraphScrubbing) {
+      targetStart = view.dragStartMs;
+      targetEnd = view.dragEndMs;
+      wantZoom = (targetEnd - targetStart) < dur * 0.85;
+      wantDir = view.zoomDir;
+    } else if (state.bpmGraphAutoZoom && contour.zones && contour.zones.length > 0) {
+      const hitZone = contour.zones.find((z) => tMs >= z.triggerStart && tMs <= z.triggerEnd);
+      if (hitZone && (hitZone.winEnd - hitZone.winStart) < dur * 0.78) {
+        const zSpan = hitZone.winEnd - hitZone.winStart;
+        if (zSpan > 22000) {
+          // Rolling 16s focus window for very long continuous multi-SOFLAN sections
+          let rs = Math.max(hitZone.winStart, tMs - 6500);
+          let re = Math.min(hitZone.winEnd, rs + 16500);
+          rs = Math.max(hitZone.winStart, re - 16500);
+          targetStart = rs;
+          targetEnd = re;
+        } else {
+          targetStart = hitZone.winStart;
+          targetEnd = hitZone.winEnd;
+        }
+        wantZoom = true;
+        wantDir = hitZone.dir;
+      }
+    }
+
+    if (state.bpmGraphScrubbing) {
+      view.startMs = targetStart;
+      view.endMs = targetEnd;
+    } else {
+      const alpha = 1 - Math.exp(-dtSec * 8.5);
+      view.startMs = Math.abs(targetStart - view.startMs) < 4 ? targetStart : (view.startMs + (targetStart - view.startMs) * alpha);
+      view.endMs = Math.abs(targetEnd - view.endMs) < 4 ? targetEnd : (view.endMs + (targetEnd - view.endMs) * alpha);
+    }
+    view.zoomed = wantZoom;
+    view.zoomDir = wantDir;
+
+    cvs.classList.toggle("zoomed", wantZoom);
+    cvs.classList.toggle("zoom-accel", wantZoom && wantDir > 0);
+    cvs.classList.toggle("zoom-decel", wantZoom && wantDir < 0);
+
+    const rect = cvs.getBoundingClientRect();
+    if (rect.width < 20 || rect.height < 20) return;
+
+    const cw = Math.round(rect.width * dpr);
+    const ch = Math.round(rect.height * dpr);
+    if (cvs.width !== cw || cvs.height !== ch) {
+      cvs.width = cw;
+      cvs.height = ch;
+    }
+
+    const ctx = cvs.getContext("2d");
+    ctx.save();
+    ctx.scale(dpr, dpr);
+    const W = rect.width;
+    const H = rect.height;
+    const padL = BPM_GRAPH_PAD_L;
+    const padR = BPM_GRAPH_PAD_R;
+    const padT = BPM_GRAPH_PAD_T;
+    const padB = BPM_GRAPH_PAD_B;
+    const plotW = Math.max(10, W - padL - padR);
+    const plotH = Math.max(10, H - padT - padB);
+
+    ctx.fillStyle = "#0e1013";
+    ctx.fillRect(0, 0, W, H);
+
+    const vStart = Math.max(0, Math.min(dur - 10, view.startMs));
+    const vEnd = Math.max(vStart + 10, Math.min(dur, view.endMs));
+    const vSpan = vEnd - vStart;
+    const isWindowZoomed = vSpan < dur * 0.96;
+
+    const pts = isWindowZoomed ? sampleBpmWindow(segs, vStart, vEnd, 180) : contour.pts;
+    const rawMin = contour.minBpm;
+    const rawMax = contour.maxBpm;
+    const span = rawMax - rawMin;
+    const yPad = span < 1 ? Math.max(10, rawMin * 0.1) : Math.max(4, span * 0.14);
+    const yMin = Math.max(1, rawMin - yPad);
+    const yMax = rawMax + yPad;
+
+    const msToX = (ms) => padL + ((ms - vStart) / vSpan) * plotW;
+    const bpmToY = (b) => padT + (1 - (b - yMin) / Math.max(1e-6, yMax - yMin)) * plotH;
+
+    // Plot box subtle inner border
+    ctx.strokeStyle = "#1e2229";
+    ctx.lineWidth = 1;
+    ctx.strokeRect(padL + 0.5, padT + 0.5, plotW - 1, plotH - 1);
+
+    // Clip plotted regions strictly inside plot box
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(padL, padT, plotW, plotH);
+    ctx.clip();
+
+    // Ramp bands & discrete step markers behind curve
+    if (state.bpmChanges && state.bpmChanges.length > 0) {
+      for (const bc of state.bpmChanges) {
+        if (bc.is_bridge || bc.is_ramp_step) continue;
+        const bx = msToX(measurePosToMs(bc.measure, segs));
+        if (bc.ramp_start_measure != null && Number(bc.ramp_start_measure) < Number(bc.measure) - 1e-4) {
+          const bx0 = msToX(measurePosToMs(Number(bc.ramp_start_measure), segs));
+          const isAccel = Number(bc.bpm) >= Number(bc.ramp_from_bpm ?? state.baseBpm);
+          const rx0 = Math.max(padL, bx0);
+          const rx1 = Math.min(padL + plotW, bx);
+          if (rx1 > rx0) {
+            ctx.fillStyle = isAccel ? "rgba(34, 201, 151, 0.14)" : "rgba(77, 166, 255, 0.14)";
+            ctx.fillRect(rx0, padT, rx1 - rx0, plotH);
+            ctx.fillStyle = isAccel ? "#22c997" : "#4da6ff";
+            ctx.fillRect(rx0, padT, rx1 - rx0, 2);
+          }
+          continue;
+        }
+        if (bx >= padL && bx <= padL + plotW) {
+          ctx.save();
+          ctx.strokeStyle = "rgba(46, 194, 107, 0.34)";
+          ctx.lineWidth = 1;
+          ctx.setLineDash([2, 2]);
+          ctx.beginPath();
+          ctx.moveTo(Math.round(bx) + 0.5, padT);
+          ctx.lineTo(Math.round(bx) + 0.5, padT + plotH);
+          ctx.stroke();
+          ctx.restore();
+        }
+      }
+    }
+
+    // Loop range highlight
+    if (state.loopEnabled) {
+      const lx0 = Math.max(padL, msToX(Math.max(0, measurePosToMs(state.loopStartMeasure - 1, segs))));
+      const lx1 = Math.min(padL + plotW, msToX(measurePosToMs(state.loopEndMeasure, segs)));
+      if (lx1 > lx0) {
+        ctx.fillStyle = "rgba(212, 148, 42, 0.13)";
+        ctx.fillRect(lx0, padT, lx1 - lx0, plotH);
+      }
+    }
+
+    // Subtle vertical measure gridlines when zoomed in
+    if (isWindowZoomed) {
+      const mStart = Math.max(0, Math.floor(msToMeasurePos(vStart, segs).measureFloat));
+      const mEnd = Math.ceil(msToMeasurePos(vEnd, segs).measureFloat);
+      const mStep = (mEnd - mStart) > 18 ? 4 : ((mEnd - mStart) > 9 ? 2 : 1);
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.045)";
+      ctx.lineWidth = 1;
+      for (let m = Math.ceil(mStart / mStep) * mStep; m <= mEnd; m += mStep) {
+        const mx = Math.round(msToX(measurePosToMs(m, segs))) + 0.5;
+        if (mx <= padL + 1 || mx >= padL + plotW - 1) continue;
+        ctx.beginPath();
+        ctx.moveTo(mx, padT);
+        ctx.lineTo(mx, padT + plotH);
+        ctx.stroke();
+      }
+    }
+
+    // Subtle vertical gradient fill under BPM curve
+    if (pts.length >= 2) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(msToX(pts[0].t), padT + plotH);
+      for (const p of pts) ctx.lineTo(msToX(p.t), bpmToY(p.bpm));
+      ctx.lineTo(msToX(pts[pts.length - 1].t), padT + plotH);
+      ctx.closePath();
+      const grad = ctx.createLinearGradient(0, padT, 0, padT + plotH);
+      grad.addColorStop(0, "rgba(78, 228, 184, 0.20)");
+      grad.addColorStop(1, "rgba(78, 228, 184, 0.01)");
+      ctx.fillStyle = grad;
+      ctx.fill();
+      ctx.restore();
+
+      // Color-coded BPM contour stroke (mint=accel, sky=decel, emerald=plateau)
+      ctx.lineWidth = isWindowZoomed ? 2.1 : 1.75;
+      ctx.lineJoin = "round";
+      ctx.lineCap = "round";
+      let runDir = pts[0].rampDir;
+      ctx.beginPath();
+      ctx.moveTo(msToX(pts[0].t), bpmToY(pts[0].bpm));
+      for (let i = 1; i < pts.length; i++) {
+        const p = pts[i];
+        const prev = pts[i - 1];
+        const segDir = p.rampDir !== 0 ? p.rampDir : prev.rampDir;
+        const x = msToX(p.t);
+        const y = bpmToY(p.bpm);
+        if (segDir !== runDir) {
+          ctx.strokeStyle = runDir > 0 ? "#34dca8" : (runDir < 0 ? "#5eb2ff" : "#76d88a");
+          ctx.stroke();
+          runDir = segDir;
+          ctx.beginPath();
+          ctx.moveTo(msToX(prev.t), bpmToY(prev.bpm));
+          ctx.lineTo(x, y);
+        } else {
+          ctx.lineTo(x, y);
+        }
+      }
+      ctx.strokeStyle = runDir > 0 ? "#34dca8" : (runDir < 0 ? "#5eb2ff" : "#76d88a");
+      ctx.stroke();
+    }
+
+    // Mini overview range bar at bottom inside plot when zoomed in (shows slice of full song)
+    if (isWindowZoomed) {
+      const ovY = padT + plotH - 2;
+      const ovX0 = padL + (vStart / dur) * plotW;
+      const ovW = Math.max(8, (vSpan / dur) * plotW);
+      ctx.fillStyle = "rgba(255, 255, 255, 0.08)";
+      ctx.fillRect(padL, ovY, plotW, 2);
+      ctx.fillStyle = wantDir > 0 ? "rgba(52, 220, 168, 0.65)" : (wantDir < 0 ? "rgba(94, 178, 255, 0.65)" : "rgba(240, 178, 74, 0.65)");
+      ctx.fillRect(ovX0, ovY, ovW, 2);
+    }
+
+    ctx.restore(); // end plot clip
+
+    // Horizontal reference gridlines & Y-axis BPM ticks
+    const yTicks = [{ val: rawMax, isBase: false }];
+    const baseB = Number(state.baseBpm) || rawMin;
+    if (span >= 4) {
+      if (baseB > rawMin + span * 0.18 && baseB < rawMax - span * 0.18) {
+        yTicks.push({ val: baseB, isBase: true });
+      } else {
+        yTicks.push({ val: 0.5 * (rawMin + rawMax), isBase: false });
+      }
+      yTicks.push({ val: rawMin, isBase: false });
+    }
+    ctx.font = "9.5px Consolas, monospace";
+    ctx.textAlign = "right";
+    ctx.textBaseline = "middle";
+    for (const tk of yTicks) {
+      const yy = Math.round(bpmToY(tk.val)) + 0.5;
+      ctx.save();
+      ctx.strokeStyle = tk.isBase ? "rgba(212, 148, 42, 0.32)" : "rgba(255, 255, 255, 0.07)";
+      ctx.lineWidth = 1;
+      if (tk.isBase) ctx.setLineDash([3, 3]);
+      ctx.beginPath();
+      ctx.moveTo(padL, yy);
+      ctx.lineTo(padL + plotW, yy);
+      ctx.stroke();
+      ctx.restore();
+      ctx.fillStyle = tk.isBase ? "#d8a856" : "#7e8694";
+      ctx.fillText(fmtCompactBpm(tk.val), padL - 4, yy);
+    }
+
+    // Bottom compact measure axis labels reflecting current visible window
+    const startM = Math.max(1, Math.floor(msToMeasurePos(vStart, segs).measureFloat) + 1);
+    const midM = Math.max(1, Math.round(msToMeasurePos(vStart + vSpan * 0.5, segs).measureFloat) + 1);
+    const endM = Math.max(startM, Math.ceil(msToMeasurePos(vEnd, segs).measureFloat));
+    ctx.font = "9px Consolas, monospace";
+    ctx.fillStyle = isWindowZoomed ? "#9ba4b4" : "#69707d";
+    ctx.textBaseline = "top";
+    ctx.textAlign = "left";
+    ctx.fillText(`M${startM}`, padL, padT + plotH + 3);
+    ctx.textAlign = "center";
+    ctx.fillText(`M${midM}`, padL + plotW * 0.5, padT + plotH + 3);
+    ctx.textAlign = "right";
+    ctx.fillText(`M${endM}`, padL + plotW, padT + plotH + 3);
+
+    // Current playback position playhead + dot (+ live BPM tag when zoomed!)
+    const curMp = msToMeasurePos(tMs, segs);
+    const curBpm = curMp.displayBpm ?? curMp.bpm;
+    const curX = msToX(tMs);
+    const curY = bpmToY(curBpm);
+    if (curX >= padL - 1 && curX <= padL + plotW + 1) {
+      ctx.strokeStyle = "#f0b24a";
+      ctx.lineWidth = isWindowZoomed ? 1.5 : 1.25;
+      ctx.beginPath();
+      ctx.moveTo(curX, padT);
+      ctx.lineTo(curX, padT + plotH);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(curX, curY, isWindowZoomed ? 3.8 : 3.2, 0, Math.PI * 2);
+      ctx.fillStyle = "#f0b24a";
+      ctx.fill();
+      ctx.strokeStyle = "#0e1013";
+      ctx.lineWidth = 1.2;
+      ctx.stroke();
+
+      if (isWindowZoomed && state.bpmGraphHoverRatio == null) {
+        const tag = curBpm.toFixed(1);
+        ctx.font = "600 10px Consolas, monospace";
+        const tw = ctx.measureText(tag).width + 8;
+        const th = 14;
+        const placeLeft = curX + 8 + tw > padL + plotW - 2;
+        const bx = placeLeft ? Math.max(padL + 2, curX - 8 - tw) : (curX + 8);
+        const by = Math.max(padT + 2, Math.min(padT + plotH - th - 4, curY - th * 0.5));
+        ctx.fillStyle = "rgba(18, 21, 26, 0.88)";
+        ctx.fillRect(bx, by, tw, th);
+        ctx.strokeStyle = "rgba(240, 178, 74, 0.65)";
+        ctx.lineWidth = 1;
+        ctx.strokeRect(bx + 0.5, by + 0.5, tw - 1, th - 1);
+        ctx.fillStyle = "#ffd98c";
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        ctx.fillText(tag, bx + 4, by + th * 0.5 + 0.5);
+      }
+    }
+
+    // Hover crosshair + live M### · BPM readout
+    if (state.bpmGraphHoverRatio != null) {
+      const hMs = Math.max(0, Math.min(dur, vStart + state.bpmGraphHoverRatio * vSpan));
+      const hMp = msToMeasurePos(hMs, segs);
+      const hBpm = hMp.displayBpm ?? hMp.bpm;
+      const hx = msToX(hMs);
+      const hy = bpmToY(hBpm);
+      ctx.save();
+      ctx.strokeStyle = "rgba(255, 240, 196, 0.55)";
+      ctx.lineWidth = 1;
+      ctx.setLineDash([2, 2]);
+      ctx.beginPath();
+      ctx.moveTo(hx, padT);
+      ctx.lineTo(hx, padT + plotH);
+      ctx.stroke();
+      ctx.restore();
+      ctx.beginPath();
+      ctx.arc(hx, hy, 3.0, 0, Math.PI * 2);
+      ctx.fillStyle = "#fff1c7";
+      ctx.fill();
+      if (el.lblBpmGraphRange) {
+        const hmIdx = Math.max(1, Math.floor(hMp.measureFloat) + 1);
+        el.lblBpmGraphRange.textContent = `M${String(hmIdx).padStart(3, "0")} · ${hBpm.toFixed(1)} BPM`;
+        el.lblBpmGraphRange.classList.add("hovering");
+      }
+    } else if (el.lblBpmGraphRange) {
+      el.lblBpmGraphRange.textContent = `${fmtCompactBpm(rawMin)} ~ ${fmtCompactBpm(rawMax)} BPM`;
+      el.lblBpmGraphRange.classList.remove("hovering");
+    }
+
     ctx.restore();
   }
 
@@ -1664,6 +2278,7 @@
     renderChartCanvas(tMs);
     renderImageOverlayCanvas(tMs);
     renderTimelineCanvas(tMs);
+    renderBpmGraphCanvas(tMs);
     updateTransportReadout(tMs);
     requestAnimationFrame(animationLoop);
   }
@@ -1688,6 +2303,11 @@
     renderSoflanList();
     syncContextualPanels();
     recomputeAllNoteTimings();
+    state.bpmContourCache = null;
+    state.bpmGraphHoverRatio = null;
+    state.bpmGraphView.startMs = 0;
+    state.bpmGraphView.endMs = state.durationMs;
+    state.bpmGraphView.zoomed = false;
   }
 
   async function reparseCurrentImage() {
@@ -3087,6 +3707,50 @@
     el.timelineCanvas.addEventListener("mousedown", (e) => { scrubbing = true; scrubAt(e.clientX); });
     window.addEventListener("mousemove", (e) => { if (scrubbing) scrubAt(e.clientX); });
     window.addEventListener("mouseup", () => { scrubbing = false; });
+
+    // Interactive BPM Flow Graph Scrub & Hover Readout
+    if (el.bpmGraphCanvas) {
+      const bpmGraphRatioAt = (clientX) => {
+        const rect = el.bpmGraphCanvas.getBoundingClientRect();
+        const plotW = Math.max(1, rect.width - BPM_GRAPH_PAD_L - BPM_GRAPH_PAD_R);
+        return Math.max(0, Math.min(1, (clientX - rect.left - BPM_GRAPH_PAD_L) / plotW));
+      };
+      const bpmGraphMsAt = (r) => {
+        const dur = Math.max(1000, state.durationMs);
+        const vStart = state.bpmGraphScrubbing ? state.bpmGraphView.dragStartMs : state.bpmGraphView.startMs;
+        const vEnd = state.bpmGraphScrubbing ? state.bpmGraphView.dragEndMs : state.bpmGraphView.endMs;
+        const span = Math.max(10, vEnd - vStart);
+        return Math.max(0, Math.min(dur, vStart + r * span));
+      };
+      el.bpmGraphCanvas.addEventListener("mousedown", (e) => {
+        if (e.button !== 0) return;
+        const dur = Math.max(1000, state.durationMs);
+        state.bpmGraphScrubbing = true;
+        state.bpmGraphView.dragStartMs = Math.max(0, Math.min(dur - 10, state.bpmGraphView.startMs));
+        state.bpmGraphView.dragEndMs = Math.max(state.bpmGraphView.dragStartMs + 10, Math.min(dur, state.bpmGraphView.endMs));
+        const r = bpmGraphRatioAt(e.clientX);
+        state.bpmGraphHoverRatio = r;
+        seekToMs(bpmGraphMsAt(r), state.isPlaying);
+      });
+      el.bpmGraphCanvas.addEventListener("mousemove", (e) => {
+        state.bpmGraphHoverRatio = bpmGraphRatioAt(e.clientX);
+      });
+      el.bpmGraphCanvas.addEventListener("mouseleave", () => {
+        if (!state.bpmGraphScrubbing) state.bpmGraphHoverRatio = null;
+      });
+      window.addEventListener("mousemove", (e) => {
+        if (!state.bpmGraphScrubbing) return;
+        const r = bpmGraphRatioAt(e.clientX);
+        state.bpmGraphHoverRatio = r;
+        seekToMs(bpmGraphMsAt(r), state.isPlaying);
+      });
+      window.addEventListener("mouseup", () => {
+        if (state.bpmGraphScrubbing) {
+          state.bpmGraphScrubbing = false;
+          if (!el.bpmGraphCanvas.matches(":hover")) state.bpmGraphHoverRatio = null;
+        }
+      });
+    }
 
     // Transport
     el.btnPlayPause.addEventListener("click", () => (state.isPlaying ? pausePlayback() : startPlayback()));

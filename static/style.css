@@ -535,6 +535,61 @@ input[type="checkbox"] {
   border-top: 1px solid var(--border);
 }
 
+.bpm-graph-wrap {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.bpm-graph-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--text-sec);
+}
+
+.bpm-graph-range {
+  font-size: 10.5px;
+  color: var(--text-dim);
+  white-space: nowrap;
+}
+
+.bpm-graph-range.hovering {
+  color: #f3ca82;
+}
+
+#bpmGraphCanvas {
+  width: 100%;
+  height: 92px;
+  display: block;
+  background: #0e1013;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  cursor: crosshair;
+  transition: height 0.28s cubic-bezier(0.22, 1, 0.36, 1), border-color 0.24s ease, box-shadow 0.24s ease;
+}
+
+#bpmGraphCanvas.zoomed {
+  height: 136px;
+  border-color: rgba(118, 216, 138, 0.48);
+  box-shadow: 0 0 0 1px rgba(118, 216, 138, 0.14);
+}
+
+#bpmGraphCanvas.zoomed.zoom-accel {
+  border-color: rgba(34, 201, 151, 0.58);
+  box-shadow: 0 0 0 1px rgba(34, 201, 151, 0.18);
+}
+
+#bpmGraphCanvas.zoomed.zoom-decel {
+  border-color: rgba(77, 166, 255, 0.58);
+  box-shadow: 0 0 0 1px rgba(77, 166, 255, 0.18);
+}
+
 .subsec-head {
   display: flex;
   align-items: center;
