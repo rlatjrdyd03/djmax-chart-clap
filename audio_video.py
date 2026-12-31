@@ -734,46 +734,151 @@ def _djmax_key_color_bgr(mode: str, lane: str) -> Tuple[int, int, int]:
 def _build_timing_segments(
     base_bpm: float,
     offset_ms: float,
-    bpm_changes: Optional[List[Dict[str, float]]] = None,
-) -> List[Tuple[float, float, float]]:
-    """Build [(start_measure, start_ms, bpm), ...] matching parser.compute_timing_map."""
+    bpm_changes: Optional[List[Dict[str, Any]]] = None,
+) -> List[Dict[str, Any]]:
+    """Build timing segments with bridge-safe display BPM and C1-smooth PCHIP ramp interpolation."""
     base = max(1.0, float(base_bpm))
-    segs: List[Tuple[float, float, float]] = [(0.0, float(offset_ms), base)]
-    if not bpm_changes:
-        return segs
-    for ch in sorted(bpm_changes, key=lambda x: float(x.get("measure", 0.0))):
-        m = max(0.0, float(ch.get("measure", 0.0)))
-        nb = max(1.0, float(ch.get("bpm", base)))
-        prev_m, prev_ms, prev_bpm = segs[-1]
-        if m <= prev_m + 1e-9:
-            segs[-1] = (prev_m, prev_ms, nb)
+    segs: List[Dict[str, Any]] = [{
+        "measure": 0.0,
+        "start_ms": float(offset_ms),
+        "bpm": base,
+        "display_bpm": base,
+        "is_bridge": False,
+        "is_ramp_step": False,
+        "ramp_id": None,
+        "ramp_start_measure": None,
+        "ramp_from_bpm": None,
+        "pchip": None,
+    }]
+    if bpm_changes:
+        for ch in sorted(bpm_changes, key=lambda x: float(x.get("measure", 0.0))):
+            m = max(0.0, float(ch.get("measure", 0.0)))
+            nb = max(1.0, float(ch.get("bpm", base)))
+            is_br = bool(ch.get("is_bridge"))
+            is_rs = bool(ch.get("is_ramp_step"))
+            rid = ch.get("ramp_id")
+            r_sm = ch.get("ramp_start_measure")
+            r_fb = ch.get("ramp_from_bpm")
+            prev = segs[-1]
+            disp_b = prev["display_bpm"] if is_br else nb
+            if m <= prev["measure"] + 1e-9:
+                segs[-1] = {
+                    **prev,
+                    "bpm": nb,
+                    "display_bpm": disp_b,
+                    "is_bridge": is_br,
+                    "is_ramp_step": is_rs,
+                    "ramp_id": rid,
+                    "ramp_start_measure": r_sm,
+                    "ramp_from_bpm": r_fb,
+                }
+            else:
+                cur_ms = prev["start_ms"] + (m - prev["measure"]) * (60000.0 / prev["bpm"]) * 4.0
+                segs.append({
+                    "measure": m,
+                    "start_ms": cur_ms,
+                    "bpm": nb,
+                    "display_bpm": disp_b,
+                    "is_bridge": is_br,
+                    "is_ramp_step": is_rs,
+                    "ramp_id": rid,
+                    "ramp_start_measure": r_sm,
+                    "ramp_from_bpm": r_fb,
+                    "pchip": None,
+                })
+
+    # Attach Fritsch-Carlson monotone cubic Hermite (PCHIP) tangents across each gradual ramp group
+    # so XMOD scroll speed and live HUD BPM glide smoothly (C1) with 0.00ms knot accuracy!
+    n = len(segs)
+    i = 0
+    while i < n:
+        rid = segs[i]["ramp_id"]
+        if rid is not None and segs[i]["is_ramp_step"]:
+            j = i
+            while j + 1 < n and segs[j + 1]["ramp_id"] == rid:
+                j += 1
+            # Stop PCHIP span right before any trailing internal `is_bridge` inside the ramp
+            j_pc = i
+            while j_pc < j and segs[j_pc]["is_ramp_step"] and not segs[j_pc]["is_bridge"]:
+                j_pc += 1
+            if j_pc - i >= 2 and segs[j]["ramp_start_measure"] is not None:
+                k_cnt = j_pc - i
+                ts_r = [segs[i + k]["start_ms"] for k in range(k_cnt + 1)]
+                ms_r = [segs[i + k]["measure"] for k in range(k_cnt + 1)]
+                hs = [ts_r[k + 1] - ts_r[k] for k in range(k_cnt)]
+                if all(h > 1e-3 for h in hs):
+                    secs = [(ms_r[k + 1] - ms_r[k]) / hs[k] for k in range(k_cnt)]
+                    if all(sc > 1e-9 for sc in secs):
+                        from_b = float(segs[j]["ramp_from_bpm"] if segs[j]["ramp_from_bpm"] is not None else segs[max(0, i - 1)]["display_bpm"])
+                        to_b = float(segs[j]["bpm"]) if j_pc == j else float(segs[j_pc - 1]["bpm"])
+                        vs = [0.0] * (k_cnt + 1)
+                        vs[0] = max(0.65 * secs[0], min(1.5 * secs[0], from_b / 240000.0))
+                        vs[k_cnt] = max(0.65 * secs[-1], min(1.5 * secs[-1], to_b / 240000.0))
+                        for k in range(1, k_cnt):
+                            vs[k] = 2.0 / (1.0 / secs[k - 1] + 1.0 / secs[k])
+                        for k in range(k_cnt):
+                            segs[i + k]["pchip"] = (hs[k], ms_r[k], ms_r[k + 1], vs[k], vs[k + 1])
+            i = j + 1
         else:
-            cur_ms = prev_ms + (m - prev_m) * (60000.0 / prev_bpm) * 4.0
-            segs.append((m, cur_ms, nb))
+            i += 1
     return segs
 
 
-def _measure_pos_to_ms(m_float: float, segs: List[Tuple[float, float, float]]) -> float:
+def _measure_pos_to_ms(m_float: float, segs: List[Dict[str, Any]]) -> float:
     chosen = segs[0]
     for seg in segs:
-        if m_float >= seg[0] - 1e-9:
+        if m_float >= seg["measure"] - 1e-9:
             chosen = seg
         else:
             break
-    m0, ms0, bpm = chosen
-    return ms0 + (m_float - m0) * (60000.0 / bpm) * 4.0
+    pc = chosen["pchip"]
+    if pc is not None:
+        h, m0, m1, v0, v1 = pc
+        if m_float <= m0 + 1e-12:
+            return float(chosen["start_ms"])
+        if m_float >= m1 - 1e-12:
+            return float(chosen["start_ms"] + h)
+        u = max(0.0, min(1.0, (m_float - m0) / max(1e-9, m1 - m0)))
+        lo, hi = 0.0, 1.0
+        for _ in range(8):
+            u2 = u * u
+            u3 = u2 * u
+            val = (2.0 * u3 - 3.0 * u2 + 1.0) * m0 + (u3 - 2.0 * u2 + u) * h * v0 + (-2.0 * u3 + 3.0 * u2) * m1 + (u3 - u2) * h * v1
+            err = val - m_float
+            if abs(err) < 1e-9:
+                break
+            if err < 0.0:
+                lo = u
+            else:
+                hi = u
+            deriv = (6.0 * u2 - 6.0 * u) * m0 + (3.0 * u2 - 4.0 * u + 1.0) * h * v0 + (-6.0 * u2 + 6.0 * u) * m1 + (3.0 * u2 - 2.0 * u) * h * v1
+            if deriv > 1e-9:
+                u_n = u - err / deriv
+                u = u_n if (lo < u_n < hi) else 0.5 * (lo + hi)
+            else:
+                u = 0.5 * (lo + hi)
+        return float(chosen["start_ms"] + u * h)
+    return float(chosen["start_ms"] + (m_float - chosen["measure"]) * (60000.0 / chosen["bpm"]) * 4.0)
 
 
-def _ms_to_measure_pos(t_ms: float, segs: List[Tuple[float, float, float]]) -> Tuple[float, float]:
+def _ms_to_measure_pos(t_ms: float, segs: List[Dict[str, Any]]) -> Tuple[float, float]:
     chosen = segs[0]
     for seg in segs:
-        if t_ms >= seg[1] - 1e-6:
+        if t_ms >= seg["start_ms"] - 1e-6:
             chosen = seg
         else:
             break
-    m0, ms0, bpm = chosen
-    m_float = m0 + (t_ms - ms0) / ((60000.0 / bpm) * 4.0)
-    return m_float, bpm
+    pc = chosen["pchip"]
+    if pc is not None:
+        h, m0, m1, v0, v1 = pc
+        u = max(0.0, min(1.0, (t_ms - chosen["start_ms"]) / h))
+        u2 = u * u
+        u3 = u2 * u
+        m_float = (2.0 * u3 - 3.0 * u2 + 1.0) * m0 + (u3 - 2.0 * u2 + u) * h * v0 + (-2.0 * u3 + 3.0 * u2) * m1 + (u3 - u2) * h * v1
+        dm_dt = ((6.0 * u2 - 6.0 * u) * m0 + (3.0 * u2 - 4.0 * u + 1.0) * h * v0 + (-6.0 * u2 + 6.0 * u) * m1 + (3.0 * u2 - 2.0 * u) * h * v1) / h
+        return float(m_float), float(max(1.0, dm_dt * 240000.0))
+    m_float = chosen["measure"] + (t_ms - chosen["start_ms"]) / ((60000.0 / chosen["bpm"]) * 4.0)
+    return float(m_float), float(chosen["display_bpm"])
 
 
 def draw_analysis_chart_panel(
@@ -791,7 +896,7 @@ def draw_analysis_chart_panel(
     color_mode: str = "subdivision",
     bpm_changes: Optional[List[Dict[str, float]]] = None,
     show_soflan: bool = True,
-    timing_segs: Optional[List[Tuple[float, float, float]]] = None,
+    timing_segs: Optional[List[Dict[str, Any]]] = None,
 ) -> None:
     """
     Draw a single frame of the Rhythm Analysis Falling-Note Viewport into `canvas[:, x_off:x_off+width]`.
@@ -872,23 +977,67 @@ def draw_analysis_chart_panel(
             elif sub % 2 == 0:
                 cv2.line(panel, (gx0, sy), (gx1, sy), (32, 35, 40), 1)
 
-    # Optional green SOFLAN (BPM change) horizontal lines & badges
+    # Optional green SOFLAN (BPM change) horizontal lines, gradual ramp bands & badges
     if show_soflan and bpm_changes:
         has_right_hud = (gx1 + 18 + 108) <= width
         hud_clear_y = (
             336 if color_mode == "subdivision" else (262 if color_mode == "subdivision_simple" else 124)
         ) if has_right_hud else 0
+
+        def _fmt_bpm_lbl(v: float) -> str:
+            return f"{int(round(v))}" if abs(v - round(v)) < 0.05 else f"{v:.1f}"
+
         for ch in bpm_changes:
-            if ch.get("is_bridge"):
+            if ch.get("is_bridge") or ch.get("is_ramp_step"):
                 continue
             bm = float(ch.get("measure", 0.0))
             bbpm = float(ch.get("bpm", base_bpm))
             bt = 0.0 if is_xmod else _measure_pos_to_ms(bm, segs)
             by = _pos_to_y(bm, bt)
+            r_start = ch.get("ramp_start_measure")
+            if r_start is not None and float(r_start) < bm - 1e-4:
+                rs = float(r_start)
+                from_b = float(ch.get("ramp_from_bpm", base_bpm))
+                rt = 0.0 if is_xmod else _measure_pos_to_ms(rs, segs)
+                ry_s = _pos_to_y(rs, rt)
+                top_y = min(by, ry_s)
+                bot_y = max(by, ry_s)
+                if bot_y < -12 or top_y > judge_y + 10:
+                    continue
+                is_accel = bbpm >= from_b
+                band_bgr = np.array([150, 205, 40] if is_accel else [245, 165, 65], dtype=np.float32)
+                line_bgr = (155, 215, 45) if is_accel else (245, 175, 75)
+                bg_badge = (24, 30, 14) if is_accel else (34, 24, 14)
+                txt_bgr = (180, 240, 110) if is_accel else (255, 205, 130)
+                ct = max(0, top_y)
+                cb = min(judge_y, bot_y)
+                if cb > ct:
+                    roi_b = panel[ct:cb, gx0:gx1].astype(np.float32)
+                    panel[ct:cb, gx0:gx1] = np.clip(roi_b * 0.86 + band_bgr * 0.14, 0, 255).astype(np.uint8)
+                    cv2.rectangle(panel, (gx0, ct), (gx0 + 3, cb), line_bgr, -1)
+                if -10 <= ry_s <= judge_y + 8:
+                    for dx in range(gx0 - 3, gx1 + 3, 8):
+                        cv2.line(panel, (dx, ry_s), (min(gx1 + 3, dx + 4), ry_s), line_bgr, 1)
+                if -10 <= by <= judge_y + 8:
+                    cv2.line(panel, (gx0 - 4, by), (gx1 + 4, by), line_bgr, 2)
+                arrow = "+" if is_accel else "-"
+                bpm_lbl = f"{_fmt_bpm_lbl(from_b)}->{_fmt_bpm_lbl(bbpm)} ({arrow})"
+                badge_y = by if (12 <= by <= judge_y - 10) else max(14, min(judge_y - 12, ct + 12))
+                (tw, _th), _ = cv2.getTextSize(bpm_lbl, cv2.FONT_HERSHEY_SIMPLEX, 0.34, 1)
+                badge_w = tw + 8
+                if (gx1 + 8 + badge_w <= width - 4) and not (has_right_hud and badge_y <= hud_clear_y):
+                    bx = gx1 + 6
+                else:
+                    bx = max(gx0 + 6, gx1 - badge_w - 4)
+                cv2.rectangle(panel, (bx, badge_y - 9), (bx + badge_w, badge_y + 7), bg_badge, -1)
+                cv2.rectangle(panel, (bx, badge_y - 9), (bx + badge_w, badge_y + 7), line_bgr, 1)
+                cv2.putText(panel, bpm_lbl, (bx + 4, badge_y + 3), cv2.FONT_HERSHEY_SIMPLEX, 0.34, txt_bgr, 1, cv2.LINE_AA)
+                continue
+
             if by < -12 or by > judge_y + 10:
                 continue
             cv2.line(panel, (gx0 - 4, by), (gx1 + 4, by), (107, 194, 46), 2)
-            bpm_lbl = f"BPM {int(round(bbpm))}" if abs(bbpm - round(bbpm)) < 1e-3 else f"BPM {bbpm:.1f}"
+            bpm_lbl = f"BPM {_fmt_bpm_lbl(bbpm)}"
             (tw, _th), _ = cv2.getTextSize(bpm_lbl, cv2.FONT_HERSHEY_SIMPLEX, 0.36, 1)
             badge_w = tw + 8
             if (gx1 + 8 + badge_w <= width - 4) and not (has_right_hud and by <= hud_clear_y):

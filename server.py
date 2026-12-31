@@ -639,7 +639,7 @@ def _library_summary(data: Dict[str, Any]) -> Dict[str, Any]:
         "total_measures": int(data.get("total_measures", 1)),
         "note_count": int(data.get("note_count", len(data.get("notes") or []))),
         "long_count": int(data.get("long_count", 0)),
-        "soflan_count": sum(1 for bc in bpm_changes if not bc.get("is_bridge")),
+        "soflan_count": sum(1 for bc in bpm_changes if not bc.get("is_bridge") and not bc.get("is_ramp_step")),
         "has_video": has_video,
         "has_plane": has_plane,
         "plane_color_mode": data.get("plane_color_mode", "djmax"),

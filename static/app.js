@@ -134,6 +134,7 @@
     libFilterMode: "ALL",
     libSearchText: "",
     bpmChanges: [],
+    expandedRamps: new Set(),
     notes: [],
     columnsOverlay: [],
     totalMeasures: 8,
@@ -229,6 +230,7 @@
     btnToggleSoflan: document.getElementById("btnToggleSoflan"),
     soflanWrap: document.getElementById("soflanWrap"),
     btnAddBpmChange: document.getElementById("btnAddBpmChange"),
+    btnAddBpmRamp: document.getElementById("btnAddBpmRamp"),
     bpmChangeList: document.getElementById("bpmChangeList"),
 
     secManualCv: document.getElementById("secManualCv"),
@@ -342,22 +344,87 @@
 
   function buildTimingSegments() {
     const base = Math.max(1, Number(state.baseBpm) || 160);
-    const segs = [{ measure: 0, bpm: base }];
+    const raw = [{
+      measure: 0,
+      bpm: base,
+      isBridge: false,
+      isRampStep: false,
+      rampId: null,
+      rampStartMeasure: null,
+      rampFromBpm: null,
+    }];
     const sorted = [...state.bpmChanges].sort((a, b) => a.measure - b.measure);
     for (const ch of sorted) {
       const m = Math.max(0, Number(ch.measure) || 0);
       const b = Math.max(1, Number(ch.bpm) || base);
-      if (m <= 1e-6) segs[0].bpm = b;
-      else segs.push({ measure: m, bpm: b });
+      const entry = {
+        measure: m,
+        bpm: b,
+        isBridge: Boolean(ch.is_bridge),
+        isRampStep: Boolean(ch.is_ramp_step),
+        rampId: ch.ramp_id ?? null,
+        rampStartMeasure: ch.ramp_start_measure ?? null,
+        rampFromBpm: ch.ramp_from_bpm ?? null,
+      };
+      if (m <= raw[raw.length - 1].measure + 1e-9) raw[raw.length - 1] = { ...raw[raw.length - 1], ...entry, measure: raw[raw.length - 1].measure };
+      else raw.push(entry);
     }
     let curMs = state.hasSourceMedia ? (Number(state.offsetMs) || 0) : 600;
     const out = [];
-    for (let i = 0; i < segs.length; i++) {
+    for (let i = 0; i < raw.length; i++) {
       if (i > 0) {
         const prev = out[i - 1];
-        curMs = prev.startMs + (segs[i].measure - prev.measure) * (60000 / prev.bpm) * 4;
+        curMs = prev.startMs + (raw[i].measure - prev.measure) * (60000 / prev.bpm) * 4;
       }
-      out.push({ measure: segs[i].measure, startMs: curMs, bpm: segs[i].bpm });
+      const dispBpm = (i > 0 && raw[i].isBridge) ? out[i - 1].displayBpm : raw[i].bpm;
+      out.push({ ...raw[i], startMs: curMs, displayBpm: dispBpm, pchip: null });
+    }
+
+    // Attach Fritsch-Carlson monotone cubic Hermite (PCHIP) tangents across each gradual ramp
+    // so XMOD scrolling and live BPM readout glide smoothly (C1) without discrete staircase jerks!
+    for (let i = 0; i < out.length; ) {
+      const rid = out[i].rampId;
+      if (rid != null && out[i].isRampStep) {
+        let j = i;
+        while (j + 1 < out.length && out[j + 1].rampId === rid) j++;
+        let jPc = i;
+        while (jPc < j && out[jPc].isRampStep && !out[jPc].isBridge) jPc++;
+        if (jPc - i >= 2 && out[j].rampStartMeasure != null) {
+          const K = jPc - i;
+          const hs = [];
+          const secs = [];
+          let ok = true;
+          for (let k = 0; k < K; k++) {
+            const hk = out[i + k + 1].startMs - out[i + k].startMs;
+            const dmk = out[i + k + 1].measure - out[i + k].measure;
+            if (hk <= 1e-3 || dmk <= 1e-9) { ok = false; break; }
+            hs.push(hk);
+            secs.push(dmk / hk);
+          }
+          if (ok) {
+            const fromB = Number(out[j].rampFromBpm ?? out[Math.max(0, i - 1)].displayBpm);
+            const toB = (jPc === j) ? Number(out[j].bpm) : Number(out[jPc - 1].bpm);
+            const vs = new Array(K + 1);
+            vs[0] = Math.max(0.65 * secs[0], Math.min(1.5 * secs[0], fromB / 240000));
+            vs[K] = Math.max(0.65 * secs[K - 1], Math.min(1.5 * secs[K - 1], toB / 240000));
+            for (let k = 1; k < K; k++) {
+              vs[k] = 2.0 / (1.0 / secs[k - 1] + 1.0 / secs[k]);
+            }
+            for (let k = 0; k < K; k++) {
+              out[i + k].pchip = {
+                h: hs[k],
+                m0: out[i + k].measure,
+                m1: out[i + k + 1].measure,
+                v0: vs[k],
+                v1: vs[k + 1],
+              };
+            }
+          }
+        }
+        i = j + 1;
+      } else {
+        i++;
+      }
     }
     return out;
   }
@@ -369,6 +436,28 @@
       if (mFloat >= item.measure - 1e-9) chosen = item;
       else break;
     }
+    if (chosen.pchip) {
+      const { h, m0, m1, v0, v1 } = chosen.pchip;
+      if (mFloat <= m0 + 1e-12) return chosen.startMs;
+      if (mFloat >= m1 - 1e-12) return chosen.startMs + h;
+      let u = Math.max(0, Math.min(1, (mFloat - m0) / Math.max(1e-9, m1 - m0)));
+      let lo = 0, hi = 1;
+      for (let it = 0; it < 8; it++) {
+        const u2 = u * u, u3 = u2 * u;
+        const val = (2 * u3 - 3 * u2 + 1) * m0 + (u3 - 2 * u2 + u) * h * v0 + (-2 * u3 + 3 * u2) * m1 + (u3 - u2) * h * v1;
+        const err = val - mFloat;
+        if (Math.abs(err) < 1e-9) break;
+        if (err < 0) lo = u; else hi = u;
+        const deriv = (6 * u2 - 6 * u) * m0 + (3 * u2 - 4 * u + 1) * h * v0 + (-6 * u2 + 6 * u) * m1 + (3 * u2 - 2 * u) * h * v1;
+        if (deriv > 1e-9) {
+          const un = u - err / deriv;
+          u = (un > lo && un < hi) ? un : 0.5 * (lo + hi);
+        } else {
+          u = 0.5 * (lo + hi);
+        }
+      }
+      return chosen.startMs + u * h;
+    }
     return chosen.startMs + (mFloat - chosen.measure) * (60000 / chosen.bpm) * 4;
   }
 
@@ -379,10 +468,20 @@
       if (ms >= item.startMs - 1e-6) chosen = item;
       else break;
     }
+    if (chosen.pchip) {
+      const { h, m0, m1, v0, v1 } = chosen.pchip;
+      const u = Math.max(0, Math.min(1, (ms - chosen.startMs) / h));
+      const u2 = u * u, u3 = u2 * u;
+      const mFloat = (2 * u3 - 3 * u2 + 1) * m0 + (u3 - 2 * u2 + u) * h * v0 + (-2 * u3 + 3 * u2) * m1 + (u3 - u2) * h * v1;
+      const dmDt = ((6 * u2 - 6 * u) * m0 + (3 * u2 - 4 * u + 1) * h * v0 + (-6 * u2 + 6 * u) * m1 + (3 * u2 - 2 * u) * h * v1) / h;
+      const smoothBpm = Math.max(1, dmDt * 240000);
+      return { measureFloat: mFloat, bpm: smoothBpm, displayBpm: smoothBpm };
+    }
     const msPerMeas = (60000 / chosen.bpm) * 4;
     return {
       measureFloat: chosen.measure + (ms - chosen.startMs) / msPerMeas,
       bpm: chosen.bpm,
+      displayBpm: chosen.displayBpm,
     };
   }
 
@@ -433,7 +532,7 @@
 
   function updateStatsPanel() {
     el.lblTotalNotes.textContent = `${state.notes.length.toLocaleString()} notes`;
-    const visSoflanCount = state.bpmChanges.filter((b) => !b.is_bridge).length;
+    const visSoflanCount = state.bpmChanges.filter((b) => !b.is_bridge && !b.is_ramp_step).length;
     el.btnToggleSoflan.textContent = visSoflanCount > 0
       ? `변속 ${visSoflanCount}구간`
       : "변속 추가";
@@ -917,17 +1016,90 @@
       if (botY > topY) ctx.fillRect(gx0, topY, curX - gx0, botY - topY);
     }
 
-    // Draw SOFLAN (BPM change) horizontal lines & BPM badges on the chart gear
+    // Draw SOFLAN (BPM change) horizontal lines, gradual ramp bands & BPM badges on the chart gear
     if (state.showSoflan && state.bpmChanges && state.bpmChanges.length > 0) {
       const hasRightHud = (W - (curX + 18)) >= 104;
       const hudClearY = hasRightHud
         ? (state.colorMode === "subdivision" ? 298 : (state.colorMode === "subdivision_simple" ? 222 : 84))
         : 0;
+      const fmtBpm = (v) => (Math.abs(v - Math.round(v)) < 0.05 ? String(Math.round(v)) : Number(v).toFixed(1));
       ctx.font = "600 10px Consolas, monospace";
+
       for (const bc of state.bpmChanges) {
-        if (bc.is_bridge) continue;
+        if (bc.is_bridge || bc.is_ramp_step) continue;
         const bMs = isXmod ? 0 : measurePosToMs(bc.measure, segs);
         const by = posToY(bc.measure, bMs);
+        const isRamp = bc.ramp_start_measure != null && Number(bc.ramp_start_measure) < Number(bc.measure) - 1e-4;
+
+        if (isRamp) {
+          const rStart = Number(bc.ramp_start_measure);
+          const fromBpm = Number(bc.ramp_from_bpm ?? state.baseBpm);
+          const toBpm = Number(bc.bpm);
+          const rStartMs = isXmod ? 0 : measurePosToMs(rStart, segs);
+          const yStart = posToY(rStart, rStartMs);
+          const topY = Math.min(by, yStart);
+          const botY = Math.max(by, yStart);
+          if (botY < -14 || topY > H + 14) continue;
+
+          const isAccel = toBpm >= fromBpm;
+          const strokeCol = isAccel ? "#22c997" : "#4da6ff";
+          const txtCol = isAccel ? "#66f2c7" : "#8ac8ff";
+          const badgeBg = isAccel ? "#0c1d18" : "#0d1824";
+          const ct = Math.max(0, topY);
+          const cb = Math.min(H, botY);
+
+          if (cb > ct) {
+            const grad = ctx.createLinearGradient(0, yStart, 0, by);
+            grad.addColorStop(0, isAccel ? "rgba(34, 201, 151, 0.05)" : "rgba(77, 166, 255, 0.05)");
+            grad.addColorStop(1, isAccel ? "rgba(34, 201, 151, 0.17)" : "rgba(77, 166, 255, 0.17)");
+            ctx.fillStyle = grad;
+            ctx.fillRect(gx0, ct, curX - gx0, cb - ct);
+            ctx.fillStyle = strokeCol;
+            ctx.fillRect(gx0, ct, 3, cb - ct);
+          }
+
+          // Dashed start boundary line
+          if (yStart >= -12 && yStart <= H + 12) {
+            const rys = Math.round(yStart) + 0.5;
+            ctx.save();
+            ctx.strokeStyle = strokeCol;
+            ctx.lineWidth = 1;
+            ctx.setLineDash([4, 3]);
+            ctx.beginPath();
+            ctx.moveTo(gx0 - 3, rys);
+            ctx.lineTo(curX + 3, rys);
+            ctx.stroke();
+            ctx.restore();
+          }
+
+          // Solid arrival boundary line
+          if (by >= -12 && by <= H + 12) {
+            const ry = Math.round(by) + 0.5;
+            ctx.strokeStyle = strokeCol;
+            ctx.lineWidth = 1.6;
+            ctx.beginPath();
+            ctx.moveTo(gx0 - 4, ry);
+            ctx.lineTo(curX + 4, ry);
+            ctx.stroke();
+          }
+
+          const dirLabel = isAccel ? "가속" : "감속";
+          const bpmTxt = `BPM ${fmtBpm(fromBpm)}→${fmtBpm(toBpm)} ${dirLabel}`;
+          const tw = ctx.measureText(bpmTxt).width + 10;
+          const badgeY = (by >= 14 && by <= H - 14) ? by : Math.max(14, Math.min(H - 14, ct + 12));
+          const canPlaceRight = (curX + 8 + tw <= W - 4) && !(hasRightHud && badgeY <= hudClearY);
+          const bx = canPlaceRight ? (curX + 6) : Math.max(gx0 + 6, curX - tw - 4);
+          ctx.fillStyle = badgeBg;
+          ctx.fillRect(bx, badgeY - 9, tw, 16);
+          ctx.strokeStyle = strokeCol;
+          ctx.lineWidth = 1;
+          ctx.strokeRect(bx + 0.5, badgeY - 8.5, tw - 1, 15);
+          ctx.fillStyle = txtCol;
+          ctx.textAlign = "left";
+          ctx.fillText(bpmTxt, bx + 5, badgeY + 2.5);
+          continue;
+        }
+
         if (by < -12 || by > H + 12) continue;
         const ry = Math.round(by) + 0.5;
         ctx.strokeStyle = "#2ec26b";
@@ -937,7 +1109,7 @@
         ctx.lineTo(curX + 4, ry);
         ctx.stroke();
 
-        const bpmTxt = Number.isInteger(bc.bpm) ? `BPM ${bc.bpm}` : `BPM ${Number(bc.bpm).toFixed(1)}`;
+        const bpmTxt = `BPM ${fmtBpm(bc.bpm)}`;
         const tw = ctx.measureText(bpmTxt).width + 10;
         const canPlaceRight = (curX + 8 + tw <= W - 4) && !(hasRightHud && by <= hudClearY);
         const bx = canPlaceRight ? (curX + 6) : Math.max(gx0 + 4, curX - tw - 4);
@@ -1315,8 +1487,20 @@
 
     if (state.bpmChanges && state.bpmChanges.length > 0) {
       for (const bc of state.bpmChanges) {
-        if (bc.is_bridge) continue;
+        if (bc.is_bridge || bc.is_ramp_step) continue;
         const bx = (measurePosToMs(bc.measure, segs) / dur) * W;
+        if (bc.ramp_start_measure != null && Number(bc.ramp_start_measure) < Number(bc.measure) - 1e-4) {
+          const bx0 = (measurePosToMs(Number(bc.ramp_start_measure), segs) / dur) * W;
+          if (bx < 0 || bx0 > W) continue;
+          const isAccel = Number(bc.bpm) >= Number(bc.ramp_from_bpm ?? state.baseBpm);
+          const rx0 = Math.max(0, bx0);
+          const rx1 = Math.min(W, bx);
+          ctx.fillStyle = isAccel ? "rgba(34, 201, 151, 0.22)" : "rgba(77, 166, 255, 0.22)";
+          ctx.fillRect(rx0, 0, Math.max(2, rx1 - rx0), H);
+          ctx.fillStyle = isAccel ? "#22c997" : "#4da6ff";
+          ctx.fillRect(rx0, 0, Math.max(2, rx1 - rx0), 3);
+          continue;
+        }
         if (bx < 0 || bx > W) continue;
         ctx.strokeStyle = "#2ec26b";
         ctx.lineWidth = 1;
@@ -1358,7 +1542,7 @@
     const mIdx = Math.max(1, Math.floor(mp.measureFloat) + 1);
     const beatIdx = Math.min(4, Math.max(1, Math.floor(((mp.measureFloat % 1) + 1) % 1 * 4) + 1));
     el.roMeasure.textContent = `M${String(mIdx).padStart(3, "0")} : ${beatIdx}/4`;
-    el.roBpm.textContent = `${mp.bpm.toFixed(1)} BPM`;
+    el.roBpm.textContent = `${(mp.displayBpm ?? mp.bpm).toFixed(1)} BPM`;
   }
 
   function getVideoDisplayRect() {
@@ -1495,6 +1679,7 @@
       state.offsetMs = Number(parsed.offset_ms) || 0;
     }
     state.bpmChanges = parsed.bpm_changes || [];
+    state.expandedRamps.clear();
     state.totalMeasures = Math.max(1, Number(parsed.total_measures) || 8);
     state.columnsOverlay = parsed.columns || [];
     state.notes = parsed.notes || [];
@@ -1579,8 +1764,93 @@
     setStatus(`첫 노트 싱크 완료 — 오프셋 ${prevOffset}ms → ${state.offsetMs}ms`);
   }
 
+  function nextRampId() {
+    let maxId = 0;
+    for (const b of state.bpmChanges) {
+      if (b.ramp_id && Number(b.ramp_id) > maxId) maxId = Number(b.ramp_id);
+    }
+    return maxId + 1;
+  }
+
+  function rebuildLinearRamp(rampId, startM, endM, fromBpm, toBpm) {
+    const sM = Math.max(0, Number(startM) || 0);
+    const eM = Math.max(sM + 0.25, Number(endM) || (sM + 1));
+    const fB = Math.max(10, Math.min(999, Number(fromBpm) || state.baseBpm));
+    const tB = Math.max(10, Math.min(999, Number(toBpm) || state.baseBpm));
+    state.bpmChanges = state.bpmChanges.filter((b) => b.ramp_id !== rampId);
+    const span = eM - sM;
+    const nSteps = Math.max(2, Math.min(32, Math.round(span / (span <= 3.0 ? 0.25 : 0.5))));
+    const stepM = span / nSteps;
+    for (let k = 0; k < nSteps; k++) {
+      const u = (k + 0.5) / nSteps;
+      const bStep = Number((fB + (tB - fB) * u).toFixed(2));
+      const mStep = Number((sM + k * stepM).toFixed(4));
+      state.bpmChanges.push({
+        measure: mStep,
+        bpm: bStep,
+        is_ramp_step: true,
+        ramp_id: rampId,
+      });
+    }
+    state.bpmChanges.push({
+      measure: Number(eM.toFixed(4)),
+      bpm: Number(tB.toFixed(2)),
+      ramp_id: rampId,
+      ramp_start_measure: Number(sM.toFixed(4)),
+      ramp_from_bpm: Number(fB.toFixed(2)),
+    });
+    state.bpmChanges.sort((a, b) => a.measure - b.measure);
+  }
+
   function renderSoflanList() {
-    el.bpmChangeList.innerHTML = state.bpmChanges.map((item, idx) => item.is_bridge ? "" : `
+    el.bpmChangeList.innerHTML = state.bpmChanges.map((item, idx) => {
+      if (item.is_bridge || item.is_ramp_step) return "";
+      const isRamp = item.ramp_start_measure != null && Number(item.ramp_start_measure) < Number(item.measure) - 1e-4;
+      if (isRamp) {
+        const rid = item.ramp_id ?? (idx + 1);
+        const fromBpm = Number(item.ramp_from_bpm ?? state.baseBpm);
+        const toBpm = Number(item.bpm);
+        const isAccel = toBpm >= fromBpm;
+        const dirCls = isAccel ? "accel" : "decel";
+        const dirTxt = isAccel ? "가속 ▲" : "감속 ▼";
+        const expanded = state.expandedRamps.has(rid);
+        const subSteps = state.bpmChanges.filter((b) => b.ramp_id === rid && b.is_ramp_step);
+        const detailHtml = expanded ? `
+          <div class="soflan-ramp-details">
+            ${subSteps.map((s) => `M${Number((s.measure + 1).toFixed(2))}: ${s.bpm}`).join(" · ")}
+            → <b>M${Number((item.measure + 1).toFixed(2))}: ${item.bpm}</b>
+          </div>` : "";
+        return `
+          <div class="soflan-item soflan-ramp ${dirCls}">
+            <div class="soflan-ramp-row">
+              <div class="grp">
+                <span class="soflan-ramp-badge ${dirCls}">${dirTxt}</span>
+                <span>M</span>
+                <input type="number" class="mono-input w-46" data-ramp-s="${rid}" value="${Number((Number(item.ramp_start_measure) + 1).toFixed(2))}" min="1" step="0.25" title="점진 변속 시작 마디" />
+                <span>~</span>
+                <input type="number" class="mono-input w-46" data-ramp-e="${rid}" value="${Number((item.measure + 1).toFixed(2))}" min="1" step="0.25" title="점진 변속 종료 마디" />
+              </div>
+              <div class="grp">
+                <button type="button" class="btn-xs" data-ramp-go="${rid}" title="구간 시작 위치로 이동">이동</button>
+                <button type="button" class="btn-xs" data-ramp-del="${rid}" title="점진 구간 삭제">삭제</button>
+              </div>
+            </div>
+            <div class="soflan-ramp-row">
+              <div class="grp">
+                <span>BPM</span>
+                <input type="number" class="mono-input w-50" data-ramp-fb="${rid}" value="${fromBpm}" min="10" max="999" step="0.5" title="시작 BPM" />
+                <span>→</span>
+                <input type="number" class="mono-input w-50" data-ramp-tb="${rid}" value="${toBpm}" min="10" max="999" step="0.5" title="도착 BPM" />
+              </div>
+              <div class="grp">
+                <button type="button" class="btn-xs" data-ramp-detail="${rid}" title="내부 실측 세부 스텝 보기">${expanded ? "접기" : `세부(${subSteps.length})`}</button>
+                <button type="button" class="btn-xs" data-ramp-unwrap="${rid}" title="구간 묶음을 해제해 개별 단일 변속으로 분리">풀기</button>
+              </div>
+            </div>
+            ${detailHtml}
+          </div>`;
+      }
+      return `
       <div class="soflan-item">
         <span>M</span>
         <input type="number" class="mono-input w-50" data-soflan-m="${idx}" value="${Number((item.measure + 1).toFixed(3))}" min="1" step="0.25" />
@@ -1588,9 +1858,10 @@
         <input type="number" class="mono-input w-54" data-soflan-b="${idx}" value="${item.bpm}" min="10" max="999" step="0.5" />
         <button type="button" class="btn-xs" data-soflan-go="${idx}" title="해당 변속 위치로 이동">이동</button>
         <button type="button" class="btn-xs" data-soflan-del="${idx}">삭제</button>
-      </div>
-    `).join("");
+      </div>`;
+    }).join("");
 
+    // Single-step SOFLAN handlers
     el.bpmChangeList.querySelectorAll("[data-soflan-go]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const item = state.bpmChanges[Number(btn.dataset.soflanGo)];
@@ -1627,7 +1898,7 @@
           }
         }
         // If no user-visible SOFLAN changes remain, clear any orphaned hidden bridges too
-        if (!state.bpmChanges.some((b) => !b.is_bridge)) {
+        if (!state.bpmChanges.some((b) => !b.is_bridge && !b.is_ramp_step)) {
           state.bpmChanges = [];
         }
         renderSoflanList();
@@ -1635,6 +1906,85 @@
         schedulePlanePreviewRefresh();
       });
     });
+
+    // Gradual ramp-range handlers
+    const findRampArrival = (rid) =>
+      state.bpmChanges.find((b) => b.ramp_id === rid && !b.is_ramp_step && !b.is_bridge);
+
+    el.bpmChangeList.querySelectorAll("[data-ramp-go]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const arr = findRampArrival(Number(btn.dataset.rampGo));
+        if (!arr) return;
+        const targetM = Math.max(0, Number(arr.ramp_start_measure ?? arr.measure) - 0.5);
+        seekToMs(measurePosToMs(targetM), false);
+      });
+    });
+
+    el.bpmChangeList.querySelectorAll("[data-ramp-detail]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const rid = Number(btn.dataset.rampDetail);
+        if (state.expandedRamps.has(rid)) state.expandedRamps.delete(rid);
+        else state.expandedRamps.add(rid);
+        renderSoflanList();
+      });
+    });
+
+    el.bpmChangeList.querySelectorAll("[data-ramp-unwrap]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const rid = Number(btn.dataset.rampUnwrap);
+        state.expandedRamps.delete(rid);
+        for (const b of state.bpmChanges) {
+          if (b.ramp_id === rid) {
+            delete b.is_ramp_step;
+            delete b.ramp_id;
+            delete b.ramp_start_measure;
+            delete b.ramp_from_bpm;
+          }
+        }
+        renderSoflanList();
+        recomputeAllNoteTimings(true);
+        schedulePlanePreviewRefresh();
+      });
+    });
+
+    el.bpmChangeList.querySelectorAll("[data-ramp-del]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const rid = Number(btn.dataset.rampDel);
+        state.expandedRamps.delete(rid);
+        state.bpmChanges = state.bpmChanges.filter((b) => b.ramp_id !== rid);
+        if (!state.bpmChanges.some((b) => !b.is_bridge && !b.is_ramp_step)) {
+          state.bpmChanges = [];
+        }
+        renderSoflanList();
+        recomputeAllNoteTimings(true);
+        schedulePlanePreviewRefresh();
+      });
+    });
+
+    const wireRampEdit = (selector) => {
+      el.bpmChangeList.querySelectorAll(selector).forEach((inp) => {
+        inp.addEventListener("change", () => {
+          const rid = Number(inp.dataset.rampS ?? inp.dataset.rampE ?? inp.dataset.rampFb ?? inp.dataset.rampTb);
+          const sInp = el.bpmChangeList.querySelector(`[data-ramp-s="${rid}"]`);
+          const eInp = el.bpmChangeList.querySelector(`[data-ramp-e="${rid}"]`);
+          const fbInp = el.bpmChangeList.querySelector(`[data-ramp-fb="${rid}"]`);
+          const tbInp = el.bpmChangeList.querySelector(`[data-ramp-tb="${rid}"]`);
+          if (!sInp || !eInp || !fbInp || !tbInp) return;
+          const sM = Math.max(0, (Number(sInp.value) || 1) - 1);
+          const eM = Math.max(sM + 0.25, (Number(eInp.value) || (sM + 2)) - 1);
+          const fB = Math.max(10, Number(fbInp.value) || state.baseBpm);
+          const tB = Math.max(10, Number(tbInp.value) || state.baseBpm);
+          rebuildLinearRamp(rid, sM, eM, fB, tB);
+          renderSoflanList();
+          recomputeAllNoteTimings(true);
+          schedulePlanePreviewRefresh();
+        });
+      });
+    };
+    wireRampEdit("[data-ramp-s]");
+    wireRampEdit("[data-ramp-e]");
+    wireRampEdit("[data-ramp-fb]");
+    wireRampEdit("[data-ramp-tb]");
   }
 
   async function runExport(exportType) {
@@ -2567,6 +2917,19 @@
       recomputeAllNoteTimings(true);
       schedulePlanePreviewRefresh();
     });
+    if (el.btnAddBpmRamp) {
+      el.btnAddBpmRamp.addEventListener("click", () => {
+        el.soflanWrap.hidden = false;
+        const pos = msToMeasurePos(state.currentSongMs);
+        const curM = Math.max(1, Math.floor(pos.measureFloat));
+        const curB = Number(pos.bpm || state.baseBpm);
+        const rid = nextRampId();
+        rebuildLinearRamp(rid, curM, curM + 2, curB, Math.min(999, Math.round(curB + 20)));
+        renderSoflanList();
+        recomputeAllNoteTimings(true);
+        schedulePlanePreviewRefresh();
+      });
+    }
 
     // Manual CV
     el.btnToggleManualCv.addEventListener("click", () => {

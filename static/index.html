@@ -131,7 +131,10 @@
           <div class="subsec" id="soflanWrap" hidden>
             <div class="subsec-head">
               <span>변속 구간 (SOFLAN)</span>
-              <button type="button" class="btn-xs" id="btnAddBpmChange">+ 추가</button>
+              <div class="soflan-head-btns">
+                <button type="button" class="btn-xs" id="btnAddBpmChange" title="단일 지점 즉각 변속 추가">+ 단일</button>
+                <button type="button" class="btn-xs" id="btnAddBpmRamp" title="시작~끝 마디 사이 점진 가속/감속 구간 추가">+ 점진</button>
+              </div>
             </div>
             <div id="bpmChangeList" class="soflan-list"></div>
           </div>

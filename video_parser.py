@@ -1625,6 +1625,98 @@ def _refine_ramp_knots_with_notes(
     return q_ts, False
 
 
+def _project_monotonic_ramp_knots(
+    q_ts: List[float],
+    b_start: float,
+    b_end: float,
+    notes: Optional[List[Dict[str, Any]]] = None,
+) -> List[float]:
+    """
+    Duration-conserving monotonic projection (PAVA + water-filling) of 1-beat ramp knot timestamps.
+    Guarantees every interior step BPM progresses monotonically from `b_start` toward `b_end` without
+    reversals or overshoots (e.g. accelerating ramps never spike high and decelerate at the end),
+    while preserving `q_ts[0]` and `q_ts[-1]` to 0.00ms.
+    Fail-closed: keeps original knots if active notes inside the ramp would significantly degrade.
+    """
+    n = len(q_ts) - 1
+    if n < 2 or abs(b_end - b_start) < 2.0:
+        return q_ts
+    dts = np.diff(np.asarray(q_ts, dtype=np.float64))
+    t_tot = float(q_ts[-1] - q_ts[0])
+    if t_tot <= 60.0 * n or bool(np.any(dts <= 30.0)):
+        return q_ts
+
+    accel = b_end > b_start
+    vals = (-dts) if accel else dts.copy()
+    blocks: List[List[float]] = []  # [sum_val, count]
+    for v in vals:
+        blocks.append([float(v), 1.0])
+        while len(blocks) >= 2 and (blocks[-2][0] / blocks[-2][1]) > (blocks[-1][0] / blocks[-1][1]):
+            b2 = blocks.pop()
+            blocks[-1][0] += b2[0]
+            blocks[-1][1] += b2[1]
+    mono = np.empty(n, dtype=np.float64)
+    pos = 0
+    for s_v, cnt in blocks:
+        c_i = int(round(cnt))
+        mono[pos : pos + c_i] = s_v / cnt
+        pos += c_i
+    if accel:
+        mono = -mono
+
+    # Water-filling clamp into [beat_min, beat_max] preserving EXACT sum == t_tot and monotonicity
+    mean_dt = t_tot / float(n)
+    b_lo_ref = min(b_start, b_end)
+    b_hi_ref = max(b_start, b_end)
+    dt_min = min(60000.0 / b_hi_ref, mean_dt * 0.99) * 0.985
+    dt_max = max(60000.0 / b_lo_ref, mean_dt * 1.01) * 1.015
+    if float(mono.min()) < dt_min or float(mono.max()) > dt_max:
+        lo_l = dt_min - float(mono.max())
+        hi_l = dt_max - float(mono.min())
+        for _ in range(48):
+            mid_l = 0.5 * (lo_l + hi_l)
+            s_m = float(np.clip(mono + mid_l, dt_min, dt_max).sum())
+            if s_m < t_tot:
+                lo_l = mid_l
+            else:
+                hi_l = mid_l
+        mono = np.clip(mono + 0.5 * (lo_l + hi_l), dt_min, dt_max)
+        mono *= t_tot / max(1e-9, float(mono.sum()))
+
+    q_new = [float(q_ts[0])]
+    acc = float(q_ts[0])
+    for dt_k in mono:
+        acc += float(dt_k)
+        q_new.append(acc)
+    q_new[-1] = float(q_ts[-1])
+
+    if notes:
+        t0, t1 = float(q_ts[0]), float(q_ts[-1])
+        r_ts = [float(rn["time_ms"]) for rn in notes if (t0 - 15.0) <= float(rn["time_ms"]) <= (t1 + 15.0)]
+        if len(r_ts) >= 4:
+            def _p90_res(kts: List[float]) -> float:
+                es = []
+                for rt in r_ts:
+                    kk = 0
+                    for j in range(len(kts) - 1):
+                        if rt >= kts[j] - 1e-6:
+                            kk = j
+                        else:
+                            break
+                    dt_iv = max(60.0, kts[kk + 1] - kts[kk])
+                    u = (rt - kts[kk]) / dt_iv
+                    e16 = abs((u * 4.0) - round(u * 4.0)) * (dt_iv * 0.25)
+                    e24 = abs((u * 6.0) - round(u * 6.0)) * (dt_iv / 6.0)
+                    es.append(min(e16, e24))
+                return float(np.percentile(es, 90))
+            p90_old = _p90_res(q_ts)
+            p90_new = _p90_res(q_new)
+            if p90_new > max(9.5, p90_old + 5.0):
+                return q_ts
+
+    return q_new
+
+
 def _apply_surgical_barline_hybrid(
     clean: List[Dict[str, Any]],
     ref_hp: float,
@@ -1772,12 +1864,33 @@ def _apply_surgical_barline_hybrid(
                         before.pop()
                     if not before:
                         before = [dict(segs[0])]
+                    # Align ramp measure boundaries to `t_bar[i_L]` on `before[-1]`'s running clock
+                    # (prevents quarter/eighth-beat pickup shifts from stretching the first ramp bar into a fake dip!)
+                    b_pre_mpm = 240000.0 / float(before[-1]["bpm"])
+                    m_start_clk = float(before[-1]["start_m"]) + (float(t_bar[i_L]) - float(before[-1]["start_ms"])) / b_pre_mpm
+                    dm_bar_shift_4 = round((m_start_clk - m_start_r) * 4.0) / 4.0
+                    dm_bar_shift_8 = round((m_start_clk - m_start_r) * 8.0) / 8.0
+                    if abs(m_start_clk - (m_start_r + dm_bar_shift_4)) > 0.08 and abs(m_start_clk - (m_start_r + dm_bar_shift_8)) < 0.04:
+                        dm_bar_shift = dm_bar_shift_8
+                    else:
+                        dm_bar_shift = dm_bar_shift_4
+                    if abs(dm_bar_shift) > 0.0 and abs(dm_bar_shift) <= 0.75:
+                        m_start_r += dm_bar_shift
+                        m_end_r += dm_bar_shift
+                    else:
+                        dm_bar_shift = 0.0
                     after = [dict(s) for s in segs if s["start_m"] > m_end_r + 0.1]
-                    t_L_clk = before[-1]["start_ms"] + (m_start_r - before[-1]["start_m"]) * (240000.0 / before[-1]["bpm"])
+                    t_L_clk = before[-1]["start_ms"] + (m_start_r - before[-1]["start_m"]) * b_pre_mpm
                     mpm_R = 240000.0 / B_R
-                    t_R_tgt = float(
-                        np.median([t_bar[k] - (m_bar_abs[k] - m_end_r) * mpm_R for k in range(sp_R["s"], sp_R["e"] + 1)])
+                    t_R_bar = float(
+                        np.median([t_bar[k] - (m_bar_abs[k] - m_bar_abs[i_R]) * mpm_R for k in range(sp_R["s"], sp_R["e"] + 1)])
                     )
+                    # Preserve the constant measure-phase offset between raw barlines and the note clock
+                    # (`dm_phase = off_L / mpm_L` -> `off_R_clk = off_L * (B_L / B_R)`) so fractional-pickup
+                    # songs (e.g. Krush M70..73) never compress or stretch the ramp by a pickup offset!
+                    off_L = float(t_L_clk) - float(t_bar[i_L])
+                    off_R_clk = off_L * (B_L / max(1.0, B_R)) if abs(off_L) <= 350.0 else 0.0
+                    t_R_tgt = t_R_bar + off_R_clk
                     if (
                         abs(B_L - float(before[-1]["bpm"])) / max(1.0, float(before[-1]["bpm"])) > 0.15
                         or abs(t_L_clk - float(t_bar[i_L])) > 2500.0
@@ -1787,8 +1900,20 @@ def _apply_surgical_barline_hybrid(
 
                     k_lo = max(0, i_L - 1)
                     k_hi = min(M - 1, i_R + 1)
-                    km = m_bar_abs[k_lo : k_hi + 1].copy()
+                    km = m_bar_abs[k_lo : k_hi + 1].copy() + dm_bar_shift
                     kt = t_bar[k_lo : k_hi + 1].copy()
+                    # Propagate endpoint clock-vs-barline offset smoothly across interior barlines
+                    # so shifting `kt[i_L]` and `kt[i_R]` preserves exact real barline durations!
+                    off_R = float(t_R_tgt) - float(t_bar[i_R])
+                    for ki in range(len(kt)):
+                        m_ki = float(km[ki])
+                        if m_ki <= m_start_r + 1e-6:
+                            kt[ki] += off_L
+                        elif m_ki >= m_end_r - 1e-6:
+                            kt[ki] += off_R
+                        else:
+                            u_ki = (m_ki - m_start_r) / max(1e-6, m_end_r - m_start_r)
+                            kt[ki] += off_L + u_ki * (off_R - off_L)
                     kt[i_L - k_lo] = t_L_clk
                     kt[i_R - k_lo] = t_R_tgt
                     dm_k = np.diff(km)
@@ -1850,6 +1975,7 @@ def _apply_surgical_barline_hybrid(
                     b_lo_ok = max(25.0, 0.65 * min(B_L, B_R))
                     b_hi_ok = min(640.0, 1.35 * max(B_L, B_R))
                     q_ts_r, op1_ref = _refine_ramp_knots_with_notes(q_ts_r, notes, b_lo_ok, b_hi_ok)
+                    q_ts_r = _project_monotonic_ramp_knots(q_ts_r, B_L, B_R, notes)
                     curv_thr_r = 1.8 if op1_ref else 3.5
                     r_chunks: List[Tuple[float, float, float]] = []
                     qi = 0
@@ -1873,7 +1999,7 @@ def _apply_surgical_barline_hybrid(
                         if not (b_lo_ok <= b_h <= b_hi_ok):
                             ramp_sane = False
                             break
-                        new_ramp.append({"start_ms": cur_t, "start_m": m_a, "bpm": b_h})
+                        new_ramp.append({"start_ms": cur_t, "start_m": m_a, "bpm": b_h, "is_ramp_step": True})
                         cur_t += (dm_h * 240000.0) / b_h
                     if not ramp_sane:
                         continue
@@ -2097,6 +2223,7 @@ def _apply_surgical_barline_hybrid(
                 "measure": round(float(s["start_m"]), 4),
                 "bpm": round(float(s["bpm"]), 2),
                 **({"is_bridge": True} if s.get("is_bridge") else {}),
+                **({"is_ramp_step": True} if s.get("is_ramp_step") else {}),
             }
             for s in segs[1:]
         ]
@@ -2261,8 +2388,16 @@ def _recover_corrupted_plateaus(
             continue
         prev_s = before[-1]
         m_at_t = prev_s["start_m"] + (t_start_new - prev_s["start_ms"]) / (240000.0 / prev_s["bpm"])
-        m_start_new = max(prev_s["start_m"] + 0.25, round(m_at_t * 4.0) / 4.0)
-        t_prev_at_m = prev_s["start_ms"] + (m_start_new - prev_s["start_m"]) * (240000.0 / prev_s["bpm"])
+        m_start_4 = max(prev_s["start_m"] + 0.25, round(m_at_t * 4.0) / 4.0)
+        t_prev_4 = prev_s["start_ms"] + (m_start_4 - prev_s["start_m"]) * (240000.0 / prev_s["bpm"])
+        m_start_8 = max(prev_s["start_m"] + 0.125, round(m_at_t * 8.0) / 8.0)
+        t_prev_8 = prev_s["start_ms"] + (m_start_8 - prev_s["start_m"]) * (240000.0 / prev_s["bpm"])
+        if abs(t_start_new - t_prev_4) > 30.0 and abs(t_start_new - t_prev_8) < 20.0:
+            m_start_new = m_start_8
+            t_prev_at_m = t_prev_8
+        else:
+            m_start_new = m_start_4
+            t_prev_at_m = t_prev_4
 
         bridge_segs: List[Dict[str, Any]] = []
         if abs(t_start_new - t_prev_at_m) > 1.5:
@@ -2316,15 +2451,20 @@ def _recover_corrupted_plateaus(
                             if dt_eb > 40.0:
                                 b_eb = round((dm_eb * 240000.0) / dt_eb, 2)
                                 if 15.0 <= b_eb <= 680.0:
-                                    sc_out = abs(b_eb - b_out_mid)
-                                    if best_out is None or sc_out < best_out[0]:
-                                        best_out = (sc_out, m_eb, t_eb, b_eb)
+                                    b_hi_lim = 1.30 * max(float(b_ind), float(after[0]["bpm"]))
+                                    b_lo_lim = 0.75 * min(float(b_ind), float(after[0]["bpm"]))
+                                    if b_lo_lim <= b_eb <= b_hi_lim:
+                                        sc_out = abs(b_eb - b_out_mid)
+                                        if best_out is None or sc_out < best_out[0]:
+                                            best_out = (sc_out, m_eb, t_eb, b_eb)
                     if best_out is not None:
                         _, m_eb, t_eb, b_eb = best_out
                         exit_bridge = [{"start_ms": t_eb, "start_m": round(m_eb, 4), "bpm": b_eb, "is_bridge": True}]
                         exit_bridged = True
             if not exit_bridged:
-                m_after_q = max(m_start_new + 0.25, round(m_after_0 * 4.0) / 4.0)
+                m_after_4 = max(m_start_new + 0.25, round(m_after_0 * 4.0) / 4.0)
+                m_after_8 = max(m_start_new + 0.125, round(m_after_0 * 8.0) / 8.0)
+                m_after_q = m_after_8 if (abs(m_after_0 - m_after_4) > 0.08 and abs(m_after_0 - m_after_8) < 0.04) else m_after_4
                 dm_shift_a = m_after_q - after[0]["start_m"]
                 for s_a in after:
                     s_a["start_m"] = round(s_a["start_m"] + dm_shift_a, 4)
@@ -2360,10 +2500,232 @@ def _recover_corrupted_plateaus(
             "measure": round(float(s["start_m"]), 4),
             "bpm": round(float(s["bpm"]), 2),
             **({"is_bridge": True} if s.get("is_bridge") else {}),
+            **({"is_ramp_step": True} if s.get("is_ramp_step") else {}),
         }
         for s in dedup[1:]
     ]
     return dedup, out_changes, drift, locked, True
+
+
+def _finalize_ramp_groups(
+    base_bpm: float,
+    bpm_changes: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Group genuine continuous ramp micro-steps (`is_ramp_step=True`) into clean visual ranges.
+
+    Preserves every entry's exact (`measure`, `bpm`) so timing/clap/metronome reconstruction is
+    bit-for-bit identical (0.00ms change). Only runs emitted as continuous ramps by R5 / OP1_RAMP
+    are grouped; discrete/short-interval step changes never carry `is_ramp_step` and remain
+    independent single-line markers.
+    """
+    if not bpm_changes:
+        return []
+    items = [dict(bc) for bc in sorted(bpm_changes, key=lambda x: float(x.get("measure", 0.0)))]
+    n = len(items)
+    cur_bpm = float(base_bpm)
+    rid = 0
+    i = 0
+    while i < n:
+        it = items[i]
+        if not it.get("is_ramp_step"):
+            if not it.get("is_bridge"):
+                cur_bpm = float(it.get("bpm", cur_bpm))
+            i += 1
+            continue
+
+        from_bpm = cur_bpm
+        # Collect contiguous `is_ramp_step` entries (max 1.5m internal gap)
+        j = i
+        while j + 1 < n:
+            nxt = items[j + 1]
+            gap_m = float(nxt["measure"]) - float(items[j]["measure"])
+            if nxt.get("is_ramp_step") and gap_m <= 1.55:
+                j += 1
+            elif (
+                nxt.get("is_bridge")
+                and j + 2 < n
+                and items[j + 2].get("is_ramp_step")
+                and (float(items[j + 2]["measure"]) - float(items[j]["measure"])) <= 1.55
+            ):
+                j += 2
+            else:
+                break
+
+        # Check whether a non-ramp arrival plateau immediately follows `j` (optionally across 1 bridge)
+        cand_arr = j + 1
+        if (
+            cand_arr < n
+            and items[cand_arr].get("is_bridge")
+            and cand_arr + 1 < n
+            and not items[cand_arr + 1].get("is_bridge")
+            and not items[cand_arr + 1].get("is_ramp_step")
+            and (float(items[cand_arr + 1]["measure"]) - float(items[j]["measure"])) <= 1.05
+        ):
+            cand_arr += 1
+
+        use_external = (
+            cand_arr < n
+            and not items[cand_arr].get("is_bridge")
+            and not items[cand_arr].get("is_ramp_step")
+            and (float(items[cand_arr]["measure"]) - float(items[j]["measure"])) <= 1.05
+        )
+
+        if use_external:
+            arr_idx = cand_arr
+            step_idxs = list(range(i, arr_idx))
+        else:
+            # Self-terminated ramp (e.g., last R5 segment already landed on the target plateau BPM)
+            arr_idx = j
+            step_idxs = list(range(i, j))
+
+        n_ramp_steps = sum(1 for k in step_idxs if items[k].get("is_ramp_step"))
+        start_m = float(items[i]["measure"])
+        end_m = float(items[arr_idx]["measure"])
+        to_bpm = float(items[arr_idx]["bpm"])
+
+        if n_ramp_steps >= 2 and (end_m - start_m) >= 0.5 - 1e-4 and abs(to_bpm - from_bpm) >= 4.0:
+            rid += 1
+            for k in step_idxs:
+                items[k]["ramp_id"] = rid
+            items[arr_idx].pop("is_ramp_step", None)
+            items[arr_idx]["ramp_id"] = rid
+            items[arr_idx]["ramp_start_measure"] = round(start_m, 4)
+            items[arr_idx]["ramp_from_bpm"] = round(from_bpm, 2)
+            cur_bpm = to_bpm
+            i = arr_idx + 1
+        else:
+            # Too short or negligible net shift -> keep every step visible individually (fail conservative)
+            for k in range(i, j + 1):
+                items[k].pop("is_ramp_step", None)
+            if not items[j].get("is_bridge"):
+                cur_bpm = float(items[j]["bpm"])
+            i = j + 1
+
+    return items
+
+
+def _enforce_continuous_soflan_clock(
+    soflan_segs: List[Dict[str, Any]],
+    parsed_notes: List[Dict[str, Any]],
+    barline_locked_segs: set,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], set, bool]:
+    """
+    Enforce strict running-clock continuity across every segment in `soflan_segs` so that
+    reconstructing timestamps from `(base_bpm, offset_ms, bpm_changes)` in the web UI,
+    metronome, and video exporter matches `soflan_segs[i]['start_ms']` to < 0.05ms.
+    Eliminates post-SOFLAN clap-vs-metronome and CMOD/XMOD grid desyncs.
+    """
+    if len(soflan_segs) <= 1:
+        return soflan_segs, [], barline_locked_segs, False
+
+    raw = [dict(s) for s in soflan_segs]
+    out: List[Dict[str, Any]] = [raw[0]]
+    new_locked: set = set([0] if 0 in barline_locked_segs else [])
+    modified = False
+
+    i = 1
+    while i < len(raw):
+        cur = raw[i]
+        prev = out[-1]
+        mpm_prev = 240000.0 / max(1.0, float(prev["bpm"]))
+        dm = float(cur["start_m"]) - float(prev["start_m"])
+        if dm <= 1e-6:
+            # Coincident measure boundary: keep latest BPM without creating zero-width segment
+            out[-1] = dict(cur)
+            out[-1]["start_m"] = prev["start_m"]
+            out[-1]["start_ms"] = prev["start_ms"]
+            if i in barline_locked_segs:
+                new_locked.add(len(out) - 1)
+            modified = True
+            i += 1
+            continue
+
+        t_pred = float(prev["start_ms"]) + dm * mpm_prev
+        err_ms = float(cur["start_ms"]) - t_pred
+        if abs(err_ms) <= 1.5:
+            cur["start_ms"] = t_pred
+            if i in barline_locked_segs:
+                new_locked.add(len(out))
+            out.append(cur)
+            i += 1
+            continue
+
+        modified = True
+        # 1) First check whether shifting `cur` and downstream segments by an exact 1/4 or 1/8 measure
+        #    restores clock continuity with zero bridge needed (e.g. Stolen Memory +153.7ms == +0.125m!).
+        m_exact = float(prev["start_m"]) + (float(cur["start_ms"]) - float(prev["start_ms"])) / mpm_prev
+        snapped = False
+        for q_div in (4.0, 8.0):
+            m_sn = max(float(prev["start_m"]) + (1.0 / q_div), round(m_exact * q_div) / q_div)
+            t_sn = float(prev["start_ms"]) + (m_sn - float(prev["start_m"])) * mpm_prev
+            if abs(t_sn - float(cur["start_ms"])) <= 6.0:
+                dm_sh = m_sn - float(cur["start_m"])
+                for k_d in range(i, len(raw)):
+                    raw[k_d]["start_m"] = round(float(raw[k_d]["start_m"]) + dm_sh, 4)
+                err_ms = float(cur["start_ms"]) - t_sn
+                t_pred = t_sn
+                snapped = True
+                break
+
+        if snapped and abs(err_ms) <= 2.5:
+            cur["start_ms"] = t_pred
+            if i in barline_locked_segs:
+                new_locked.add(len(out))
+            out.append(cur)
+            i += 1
+            continue
+
+        # 2) Absorb remaining discontinuity via the smoothest empty-gap (or widest) internal bridge
+        #    ending at `cur["start_m"]`, keeping bridge BPM as close as possible to neighboring BPMs.
+        b_mid = 0.5 * (float(prev["bpm"]) + float(cur["bpm"]))
+        best_br: Optional[Tuple[int, float, float, float, float, float]] = None
+        for dm_br in (0.25, 0.5, 1.0, 1.5, 2.0, 3.0):
+            m_br = float(cur["start_m"]) - dm_br
+            if m_br < float(prev["start_m"]) - 1e-6:
+                continue
+            t_br = float(prev["start_ms"]) + (m_br - float(prev["start_m"])) * mpm_prev
+            dt_br = float(cur["start_ms"]) - t_br
+            if dt_br <= 45.0:
+                continue
+            b_br = round((dm_br * 240000.0) / dt_br, 2)
+            if not (15.0 <= b_br <= 680.0):
+                continue
+            n_in = sum(1 for rn in parsed_notes if (t_br + 12.0) < float(rn["time_ms"]) < (float(cur["start_ms"]) - 12.0))
+            cand = (1 if n_in > 0 else 0, abs(b_br - b_mid), dm_br, m_br, t_br, b_br)
+            if best_br is None or cand[:2] < best_br[:2]:
+                best_br = cand
+
+        if best_br is not None:
+            _, _, dm_br, m_br, t_br, b_br = best_br
+            if m_br <= float(prev["start_m"]) + 1e-4:
+                out[-1]["bpm"] = b_br
+                if len(out) > 1:
+                    out[-1]["is_bridge"] = True
+                cur["start_ms"] = float(out[-1]["start_ms"]) + (float(cur["start_m"]) - float(out[-1]["start_m"])) * (240000.0 / b_br)
+            else:
+                out.append({"start_ms": t_br, "start_m": round(m_br, 4), "bpm": b_br, "is_bridge": True})
+                cur["start_ms"] = t_br + (dm_br * 240000.0) / b_br
+        else:
+            cur["start_ms"] = t_pred
+
+        if i in barline_locked_segs:
+            new_locked.add(len(out))
+        out.append(cur)
+        i += 1
+
+    if not modified:
+        return soflan_segs, [], barline_locked_segs, False
+
+    out_changes = [
+        {
+            "measure": round(float(s["start_m"]), 4),
+            "bpm": round(float(s["bpm"]), 2),
+            **({"is_bridge": True} if s.get("is_bridge") else {}),
+            **({"is_ramp_step": True} if s.get("is_ramp_step") else {}),
+        }
+        for s in out[1:]
+    ]
+    return out, out_changes, new_locked, True
 
 
 def extract_chart_from_video(
@@ -4604,6 +4966,14 @@ def extract_chart_from_video(
                                     m_end_exact = m_ramp_0 + dm_exact_m
                                     k_q_end = int(round((t_end_raw - true_off) / new_beat_ms))
                                     t_end_exact = true_off + k_q_end * new_beat_ms
+                                    # If `true_off` is half a beat (1/8-measure) out of phase with a short ramp's
+                                    # continuous downbeat (e.g. pickup-shifted songs like Krush/CRAVING), snap to
+                                    # the exact half-beat grid point instead of ripping `t_end_exact` by +-0.5 beat!
+                                    if n_q_steps <= 12 and abs(t_end_exact - t_end_raw) > 0.36 * new_beat_ms:
+                                        k_h_end = int(round((t_end_raw - true_off) / (0.5 * new_beat_ms)))
+                                        t_end_half = true_off + k_h_end * (0.5 * new_beat_ms)
+                                        if abs(t_end_half - t_end_raw) < 0.14 * new_beat_ms:
+                                            t_end_exact = t_end_half
                                     # Re-align `dm_exact_m` if `t_end_exact` snapped by ~1 beat relative to XMOD integral
                                     s_at_end_exact = float(np.interp(t_end_exact * fps / 1000.0 - f_r0, idx_r, S_r))
                                     n_q_aligned = max(2, int(round(((s_at_end_exact - s_at_t0) / max(1.0, px_per_meas)) * 4.0)))
@@ -4628,6 +4998,7 @@ def extract_chart_from_video(
                                         max(15.0, 0.65 * min(b_prev_r, b_next_r)),
                                         min(640.0, 1.35 * max(b_prev_r, b_next_r)),
                                     )
+                                    q_ts_all = _project_monotonic_ramp_knots(q_ts_all, b_prev_r, b_next_r, parsed_notes)
                                     curv_thr_r5 = 1.8 if ramp_refined else 3.5
                                     chunk_ms: List[float] = []
                                     step_ts: List[float] = [t_ramp_0]
@@ -4661,13 +5032,12 @@ def extract_chart_from_video(
                                             seg_t_acc += (cm * 240000.0) / float(soflan_segs[-1]["bpm"])
                                             m_k += cm
                                             continue
-                                        prec = 2 if (sk == len(chunk_ms) - 1) else 1
-                                        bpm_k = float(round((cm * 240000.0) / dt_k, prec))
+                                        bpm_k = float(round((cm * 240000.0) / dt_k, 2))
                                         bpm_k = max(15.0, min(640.0, bpm_k))
-                                        thresh = 0.3 if (sk == len(chunk_ms) - 1) else 1.2
+                                        thresh = 0.3 if (sk == len(chunk_ms) - 1) else 0.8
                                         if abs(bpm_k - soflan_segs[-1]["bpm"]) >= thresh:
-                                            soflan_segs.append({"start_ms": seg_t_acc, "start_m": m_k, "bpm": bpm_k})
-                                            detected_bpm_changes.append({"measure": round(float(m_k), 4), "bpm": bpm_k})
+                                            soflan_segs.append({"start_ms": seg_t_acc, "start_m": m_k, "bpm": bpm_k, "is_ramp_step": True})
+                                            detected_bpm_changes.append({"measure": round(float(m_k), 4), "bpm": bpm_k, "is_ramp_step": True})
                                         seg_t_acc += (cm * 240000.0) / float(soflan_segs[-1]["bpm"])
                                         m_k += cm
 
@@ -4737,18 +5107,32 @@ def extract_chart_from_video(
                                             seg_start_m = m_gap_0 + dm_gap
                                             seg_start_t = t_gap_0 + (dm_gap * 240000.0) / float(soflan_segs[-1]["bpm"])
                                 elif q16_shifted and (seg_start_m - 0.25) >= (cur_m_abs + 0.25 - 1e-6):
-                                    # 3) Single 1-beat transition bridge absorbing a brief unsegmented speed dip
-                                    # right before `seg_start_m` so the plateau locks onto `true_off` at 0.00ms!
-                                    m_br0 = seg_start_m - 0.25
-                                    t_br0 = cur_t_ms + (m_br0 - cur_m_abs) * prev_ms_per_m
+                                    # 3) Smoothest transition bridge (searching 0.25m..2.0m empty gaps first so
+                                    #    a phase shift never spikes BPM to 380+ over active notes!).
                                     dt_shift = ((true_off - expected_q_t + new_beat_ms * 0.5) % new_beat_ms) - new_beat_ms * 0.5
-                                    dt_br = (seg_start_t + dt_shift) - t_br0
-                                    if dt_br >= 120.0:
-                                        bpm_br = float(round((0.25 * 240000.0) / dt_br, 2))
-                                        if 15.0 <= bpm_br <= 640.0 and abs(bpm_br - soflan_segs[-1]["bpm"]) >= 0.5:
-                                            soflan_segs.append({"start_ms": t_br0, "start_m": m_br0, "bpm": bpm_br, "is_bridge": True})
-                                            detected_bpm_changes.append({"measure": round(float(m_br0), 4), "bpm": bpm_br, "is_bridge": True})
-                                            seg_start_t = t_br0 + (0.25 * 240000.0) / bpm_br
+                                    t_tgt_br = seg_start_t + dt_shift
+                                    b_mid_r5 = 0.5 * (float(soflan_segs[-1]["bpm"]) + float(bpm_i))
+                                    best_r5_br: Optional[Tuple[int, float, float, float, float, float]] = None
+                                    for dm_br in (0.25, 0.5, 1.0, 1.5, 2.0):
+                                        m_br0 = seg_start_m - dm_br
+                                        if m_br0 < cur_m_abs + 0.25 - 1e-6:
+                                            continue
+                                        t_br0 = cur_t_ms + (m_br0 - cur_m_abs) * prev_ms_per_m
+                                        dt_br = t_tgt_br - t_br0
+                                        if dt_br < 120.0:
+                                            continue
+                                        bpm_br = float(round((dm_br * 240000.0) / dt_br, 2))
+                                        if not (15.0 <= bpm_br <= 640.0) or abs(bpm_br - soflan_segs[-1]["bpm"]) < 0.5:
+                                            continue
+                                        has_n_br = 1 if any((t_br0 + 12.0) < float(rn["time_ms"]) < (t_tgt_br - 12.0) for rn in parsed_notes) else 0
+                                        cand_r5 = (has_n_br, abs(bpm_br - b_mid_r5), dm_br, m_br0, t_br0, bpm_br)
+                                        if best_r5_br is None or cand_r5[:2] < best_r5_br[:2]:
+                                            best_r5_br = cand_r5
+                                    if best_r5_br is not None:
+                                        _, _, dm_br, m_br0, t_br0, bpm_br = best_r5_br
+                                        soflan_segs.append({"start_ms": t_br0, "start_m": round(m_br0, 4), "bpm": bpm_br, "is_bridge": True})
+                                        detected_bpm_changes.append({"measure": round(float(m_br0), 4), "bpm": bpm_br, "is_bridge": True})
+                                        seg_start_t = t_br0 + (dm_br * 240000.0) / bpm_br
                                 elif best_e16_snap < med_e16_existing - 1.0:
                                     seg_start_m = best_m_snap
                                     seg_start_t = best_t_snap
@@ -4826,6 +5210,16 @@ def extract_chart_from_video(
         )
         if rec_mod:
             detected_bpm_changes = rec_changes
+            eff_bpm = float(soflan_segs[0]["bpm"])
+            eff_offset = float(soflan_segs[0]["start_ms"])
+
+        # Enforce strict clock continuity across `soflan_segs` -> `detected_bpm_changes` so
+        # clap, metronome, CMOD grid, and XMOD scroll agree to < 0.05ms across every SOFLAN!
+        soflan_segs, cont_changes, barline_locked_segs, cont_mod = _enforce_continuous_soflan_clock(
+            soflan_segs, parsed_notes, barline_locked_segs
+        )
+        if cont_mod:
+            detected_bpm_changes = cont_changes
             eff_bpm = float(soflan_segs[0]["bpm"])
             eff_offset = float(soflan_segs[0]["start_ms"])
 
@@ -5606,6 +6000,8 @@ def extract_chart_from_video(
         default=1,
     )
 
+    detected_bpm_changes = _finalize_ramp_groups(float(eff_bpm), detected_bpm_changes)
+
     other_diag = _diagnose_other_notes(
         video_path=video_path,
         parsed_notes=parsed_notes,
@@ -6005,9 +6401,50 @@ def render_extracted_plane_chart_png(
             dur = float(n.get("duration") or 0.0)
             _draw_note_span(ms, ms + dur, "main", str(n["lane"]), _note_bgr(n), n.get("kind") == "long")
 
-    # Green BPM & SOFLAN markers (hide internal phase-sync bridges)
+    # Green BPM & SOFLAN markers (hide internal phase-sync bridges & grouped ramp micro-steps)
+    def _fmt_bpm_short(v: float) -> str:
+        return f"{int(round(v))}" if abs(v - round(v)) < 0.05 else f"{v:.1f}"
+
+    # 1) Draw translucent ramp bands for gradual acceleration / deceleration ranges
+    for bc in bpm_changes:
+        if bc.get("is_bridge") or bc.get("is_ramp_step"):
+            continue
+        r_start = bc.get("ramp_start_measure")
+        if r_start is None:
+            continue
+        r_s = float(r_start)
+        r_e = float(bc.get("measure", r_s))
+        if r_e <= r_s + 1e-4:
+            continue
+        from_b = float(bc.get("ramp_from_bpm", base_bpm))
+        to_b = float(bc.get("bpm", base_bpm))
+        is_accel = to_b >= from_b
+        band_bgr = np.array([150, 205, 40] if is_accel else [245, 165, 65], dtype=np.float32)
+        line_bgr = (155, 215, 45) if is_accel else (245, 175, 75)
+
+        c_start = max(0, min(n_cols - 1, int(math.floor(r_s / mpc))))
+        c_end = max(c_start, min(n_cols - 1, int(math.floor(max(r_s, r_e - 1e-6) / mpc))))
+        for ci in range(c_start, c_end + 1):
+            x0, y_top_c, x1, y_bot_c, sm, nb = col_geoms[ci]
+            s_cl = max(float(sm), r_s)
+            e_cl = min(float(sm + nb), r_e)
+            yb_r = max(y_top_c, min(y_bot_c, int(round(y_bot_c - (s_cl - sm) * meas_px))))
+            yt_r = max(y_top_c, min(y_bot_c, int(round(y_bot_c - (e_cl - sm) * meas_px))))
+            if yb_r > yt_r:
+                roi_band = canvas[yt_r:yb_r, x0:x1].astype(np.float32)
+                canvas[yt_r:yb_r, x0:x1] = np.clip(roi_band * 0.85 + band_bgr * 0.15, 0, 255).astype(np.uint8)
+            if ci == c_start:
+                for dx in range(x0 - 3, x1 + 3, 6):
+                    cv2.line(canvas, (dx, yb_r), (min(x1 + 3, dx + 3), yb_r), line_bgr, 1)
+            if ci == c_end:
+                cv2.line(canvas, (x0 - 4, yt_r), (x1 + 4, yt_r), line_bgr, 1)
+                lbl_r = f"{_fmt_bpm_short(from_b)}>{_fmt_bpm_short(to_b)}"
+                cv2.putText(canvas, lbl_r, (x1 + 4, yt_r - 2), cv2.FONT_HERSHEY_SIMPLEX, 0.30, line_bgr, 1, cv2.LINE_AA)
+
+    # 2) Base BPM + discrete step SOFLAN markers
     bpm_marks = [{"measure": 0.0, "bpm": base_bpm}] + [
-        bc for bc in bpm_changes if not bc.get("is_bridge")
+        bc for bc in bpm_changes
+        if not bc.get("is_bridge") and not bc.get("is_ramp_step") and bc.get("ramp_start_measure") is None
     ]
     for bm in bpm_marks:
         m_val = float(bm.get("measure", 0.0))
@@ -6016,7 +6453,7 @@ def render_extracted_plane_chart_png(
         x0, _yt, x1, y_bot_c, sm, _nb = col_geoms[ci]
         by = int(round(y_bot_c - (m_val - sm) * meas_px))
         cv2.line(canvas, (x0 - 4, by), (x1 + 4, by), (0, 230, 0), 1)
-        b_txt = f"{int(round(b_val))}" if abs(b_val - round(b_val)) < 1e-3 else f"{b_val:.1f}"
+        b_txt = _fmt_bpm_short(b_val)
         cv2.putText(canvas, b_txt, (x1 + 5, by - 2), cv2.FONT_HERSHEY_SIMPLEX, 0.35, (0, 235, 0), 1, cv2.LINE_AA)
 
     # Header tag
