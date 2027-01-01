@@ -15,6 +15,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import math
 import re
 import subprocess
+import uuid
 import wave
 import cv2
 import imageio_ffmpeg
@@ -117,21 +118,42 @@ def build_percussion_sample(preset: str = "woodblock", sr: int = SAMPLE_RATE) ->
 
 def load_custom_wav_sample(wav_path: Path, sr: int = SAMPLE_RATE) -> np.ndarray:
     """Load and resample an external .wav clap effect to mono float32 at `sr`."""
-    file_sr, data = wavfile.read(str(wav_path))
-    if data.dtype == np.int16:
-        arr = data.astype(np.float32) / 32768.0
-    elif data.dtype == np.int32:
-        arr = data.astype(np.float32) / 2147483648.0
-    elif data.dtype == np.uint8:
-        arr = (data.astype(np.float32) - 128.0) / 128.0
-    else:
-        arr = data.astype(np.float32)
+    try:
+        file_sr, data = wavfile.read(str(wav_path))
+        if data.dtype == np.int16:
+            arr = data.astype(np.float32) / 32768.0
+        elif data.dtype == np.int32:
+            arr = data.astype(np.float32) / 2147483648.0
+        elif data.dtype == np.uint8:
+            arr = (data.astype(np.float32) - 128.0) / 128.0
+        else:
+            arr = data.astype(np.float32)
+        if arr.ndim == 2:
+            arr = np.mean(arr, axis=1)
+        if len(arr) == 0:
+            raise ValueError("빈 WAV 파일입니다.")
+        if file_sr != sr and len(arr) > 4:
+            target_len = max(1, int(round(len(arr) * float(sr) / float(file_sr))))
+            arr = sp_signal.resample(arr, target_len).astype(np.float32)
+    except ValueError as ve:
+        if "빈 WAV" in str(ve):
+            raise
+        # Fallback to bundled FFmpeg for ADPCM / extensible / non-standard WAV formats
+        proc = subprocess.run(
+            [
+                get_ffmpeg(), "-nostdin", "-v", "error", "-i", str(wav_path),
+                "-vn", "-ac", "1", "-ar", str(sr), "-f", "f32le", "pipe:1",
+            ],
+            capture_output=True,
+            timeout=30,
+        )
+        if proc.returncode != 0 or len(proc.stdout) < 4:
+            raise ValueError(f"WAV 디코딩 실패: {ve}") from ve
+        arr = np.frombuffer(proc.stdout, dtype=np.float32).copy()
 
-    if arr.ndim == 2:
-        arr = np.mean(arr, axis=1)
-    if file_sr != sr and len(arr) > 4:
-        target_len = max(1, int(round(len(arr) * float(sr) / float(file_sr))))
-        arr = sp_signal.resample(arr, target_len).astype(np.float32)
+    arr = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
+    if len(arr) == 0:
+        raise ValueError("빈 WAV 파일입니다.")
     peak = float(np.max(np.abs(arr))) + 1e-9
     return (arr[:sr] / peak * 0.92).astype(np.float32)
 
@@ -160,10 +182,23 @@ def _prepare_clap_events(
 
     # Group notes within 1.8ms into simultaneous hit events so chords don't clip or phase-comb
     shift_ms = float(clap_offset_ms)
-    sorted_notes = sorted(notes, key=lambda n: float(n["time_ms"]))
+    valid_notes: List[Tuple[float, Dict[str, Any]]] = []
+    for n in notes:
+        if not isinstance(n, dict):
+            continue
+        raw_t = n.get("time_ms")
+        if raw_t is None:
+            continue
+        try:
+            tf = float(raw_t)
+        except (ValueError, TypeError):
+            continue
+        if math.isfinite(tf):
+            valid_notes.append((tf, n))
+    valid_notes.sort(key=lambda x: x[0])
     grouped_events: List[Tuple[float, List[Dict[str, Any]]]] = []
-    for n in sorted_notes:
-        t_ms = float(n["time_ms"]) + shift_ms
+    for raw_t_ms, n in valid_notes:
+        t_ms = raw_t_ms + shift_ms
         if t_ms < 0:
             continue
         if grouped_events and abs(t_ms - grouped_events[-1][0]) <= 1.8:
@@ -311,10 +346,14 @@ def _probe_media_info(media_path: Path) -> Dict[str, Any]:
         capture_output=True,
         text=True,
         errors="replace",
+        timeout=30,
     )
     stderr = proc.stderr or ""
     n_audio = len(_RE_AUDIO_STREAM.findall(stderr))
-    has_video = bool(_RE_VIDEO_STREAM.search(stderr))
+    has_video = any(
+        _RE_VIDEO_STREAM.match(line) and "(attached pic)" not in line.lower()
+        for line in stderr.splitlines()
+    )
     container_dur: Optional[float] = None
     m_dur = _RE_DURATION.search(stderr)
     if m_dur:
@@ -338,9 +377,11 @@ def _probe_video_duration_sec(media_path: Path, container_dur: Optional[float] =
 
     # Check OpenCV metadata only when both fps and frame count are sane positive finite numbers
     cap = cv2.VideoCapture(str(media_path))
-    cv_fps = cap.get(cv2.CAP_PROP_FPS)
-    cv_frames = cap.get(cv2.CAP_PROP_FRAME_COUNT)
-    cap.release()
+    try:
+        cv_fps = cap.get(cv2.CAP_PROP_FPS)
+        cv_frames = cap.get(cv2.CAP_PROP_FRAME_COUNT)
+    finally:
+        cap.release()
     if (
         cv_fps is not None
         and cv_frames is not None
@@ -360,6 +401,7 @@ def _probe_video_duration_sec(media_path: Path, container_dur: Optional[float] =
         capture_output=True,
         text=True,
         errors="replace",
+        timeout=60,
     )
     times = _RE_TIME_PROGRESS.findall(proc.stderr or "")
     if times:
@@ -385,7 +427,7 @@ def _select_best_audio_stream(media_path: Path, n_audio: int) -> int:
             if limit_sec is not None:
                 cmd += ["-t", str(limit_sec)]
             cmd += ["-ac", "1", "-ar", "8000", "-f", "f32le", "pipe:1"]
-            proc = subprocess.run(cmd, capture_output=True)
+            proc = subprocess.run(cmd, capture_output=True, timeout=60)
             if proc.returncode == 0 and len(proc.stdout) >= 4:
                 samples = np.frombuffer(proc.stdout, dtype=np.float32)
                 rms = float(np.sqrt(np.mean(samples * samples))) if len(samples) > 0 else 0.0
@@ -652,8 +694,10 @@ def export_overlay_video(
     using `-c:v copy` (lossless original video stream, completes in seconds).
     """
     info = _probe_media_info(source_video)
+    if not info.get("has_video", False):
+        raise ValueError("영상 트랙이 없는 파일입니다. '채보 MP4' 또는 'WAV' 출력을 이용해 주세요.")
     video_dur = _probe_video_duration_sec(source_video, container_dur=info["container_dur"])
-    tmp_wav = out_mp4.with_suffix(".mix_tmp.wav")
+    tmp_wav = out_mp4.with_suffix(f".{uuid.uuid4().hex[:6]}.mix_tmp.wav")
     try:
         _stream_mix_media_to_wav(
             out_wav=tmp_wav,
@@ -687,9 +731,26 @@ def export_overlay_video(
             "-shortest",
             str(out_mp4),
         ]
-        proc = subprocess.run(cmd, capture_output=True, text=True)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
         if proc.returncode != 0:
-            raise RuntimeError(f"FFmpeg mux failed: {proc.stderr}")
+            # Fallback to fast H.264 re-encode when source video codec (e.g. VP8/XVID/FLV) cannot mux into MP4 via copy
+            # Pad odd dimensions to even so yuv420p/libx264 never fails on cropped screen recordings!
+            cmd_enc = [
+                ffmpeg, "-y", "-nostdin", "-v", "error",
+                "-i", str(source_video),
+                "-i", str(tmp_wav),
+                "-map", "0:v:0",
+                "-map", "1:a:0",
+                "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2:color=black",
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p",
+                "-af", "apad",
+                "-c:a", "aac", "-b:a", "256k",
+                "-shortest",
+                str(out_mp4),
+            ]
+            proc2 = subprocess.run(cmd_enc, capture_output=True, text=True, timeout=600)
+            if proc2.returncode != 0:
+                raise RuntimeError(f"FFmpeg mux failed: {proc.stderr or proc2.stderr}")
     finally:
         if tmp_wav.exists():
             tmp_wav.unlink(missing_ok=True)
@@ -719,7 +780,10 @@ def _djmax_key_color_bgr(mode: str, lane: str) -> Tuple[int, int, int]:
         return (62, 58, 232)
     if lane in ("SL", "SR"):
         return (226, 198, 52)
-    idx = int(lane)
+    try:
+        idx = int(lane)
+    except (ValueError, TypeError):
+        return (236, 238, 244)
     if mode.upper() == "4B":
         return (236, 238, 244) if idx in (1, 4) else (235, 146, 58)
     if mode.upper() == "5B":
@@ -753,9 +817,20 @@ def _build_timing_segments(
         "disp_glide": None,
     }]
     if bpm_changes:
-        for ch in sorted(bpm_changes, key=lambda x: float(x.get("measure", 0.0))):
-            m = max(0.0, float(ch.get("measure", 0.0)))
-            nb = max(1.0, float(ch.get("bpm", base)))
+        clean_bcs: List[Tuple[float, float, Dict[str, Any]]] = []
+        for ch in bpm_changes:
+            if not isinstance(ch, dict):
+                continue
+            try:
+                mv = float(ch.get("measure"))
+                bv = float(ch.get("bpm"))
+            except (ValueError, TypeError):
+                continue
+            if not (math.isfinite(mv) and math.isfinite(bv)):
+                continue
+            clean_bcs.append((max(0.0, mv), max(1.0, min(1200.0, bv)), ch))
+        clean_bcs.sort(key=lambda t: t[0])
+        for m, nb, ch in clean_bcs:
             is_br = bool(ch.get("is_bridge"))
             is_rs = bool(ch.get("is_ramp_step"))
             rid = ch.get("ramp_id")
@@ -1059,8 +1134,10 @@ def draw_analysis_chart_panel(
     cv2.line(panel, (gx0, 0), (gx0, height), (92, 98, 110), 1)
     cv2.line(panel, (gx1, 0), (gx1, height), (92, 98, 110), 1)
 
-    # Pixels per millisecond based on scroll_speed
-    px_per_ms = 0.32 * float(scroll_speed)
+    # Pixels per millisecond based on scroll_speed (clamped so <=0 or NaN never divides by zero)
+    raw_spd = float(scroll_speed)
+    safe_spd = max(0.25, min(12.0, raw_spd if math.isfinite(raw_spd) else 2.4))
+    px_per_ms = 0.32 * safe_spd
     visible_ahead_ms = judge_y / px_per_ms
     visible_behind_ms = (height - judge_y) / px_per_ms
 
@@ -1181,26 +1258,38 @@ def draw_analysis_chart_panel(
     note_h = 8
     active_subdivs: List[int] = []
     for n in notes:
-        nt = float(n["time_ms"])
-        et = float(n.get("end_time_ms", nt))
-        nm_start = float(n.get("measure", 0)) + float(n.get("pos", 0.0))
-        nm_end = nm_start + float(n.get("duration", 0.0))
+        if not isinstance(n, dict):
+            continue
+        try:
+            nt = float(n.get("time_ms") if n.get("time_ms") is not None else 0.0)
+            raw_et = n.get("end_time_ms")
+            et = float(raw_et) if raw_et is not None else nt
+            nm_start = float(n.get("measure") or 0) + float(n.get("pos") or 0.0)
+            nm_end = nm_start + max(0.0, float(n.get("duration") or 0.0))
+        except (ValueError, TypeError):
+            continue
+        if not (math.isfinite(nt) and math.isfinite(et)):
+            continue
         if is_xmod:
             if nm_end < first_m - 0.5 or nm_start > last_m + 0.5:
                 continue
         else:
             if et < t_ms - 80.0 or nt > t_ms + visible_ahead_ms + 40.0:
                 continue
-        lid = n["lane"]
+        lid = str(n.get("lane", ""))
         if lid not in lane_x:
             continue
         lx0, lx1, _ = lane_x[lid]
         y_head = _pos_to_y(nm_start, nt)
 
+        try:
+            sub_i = int(n.get("subdivision") or 16)
+        except (ValueError, TypeError):
+            sub_i = 16
         if color_mode == "subdivision":
-            col = SUBDIV_COLORS_BGR.get(int(n.get("subdivision", 16)), (176, 162, 154))
+            col = SUBDIV_COLORS_BGR.get(sub_i, (176, 162, 154))
         elif color_mode == "subdivision_simple":
-            col = SUBDIV_SIMPLE_COLORS_BGR.get(int(n.get("subdivision", 16)), (176, 162, 154))
+            col = SUBDIV_SIMPLE_COLORS_BGR.get(sub_i, (176, 162, 154))
         else:
             col = _djmax_key_color_bgr(mode, lid)
 
@@ -1210,14 +1299,15 @@ def draw_analysis_chart_panel(
             if y_draw_head > y_tail:
                 body_c = tuple(int(c * 0.48) for c in col)
                 cv2.rectangle(panel, (lx0 + 3, max(0, y_tail)), (lx1 - 3, y_draw_head), body_c, -1)
-                cv2.rectangle(panel, (lx0 + 3, max(0, y_tail)), (lx1 - 3, max(0, y_tail) + 4), col, -1)
+                if y_tail >= 0:
+                    cv2.rectangle(panel, (lx0 + 3, y_tail), (lx1 - 3, min(y_draw_head, y_tail + 4)), col, -1)
 
         if nt >= t_ms - 28.0:
             cv2.rectangle(panel, (lx0 + 2, y_head - note_h), (lx1 - 2, y_head), col, -1)
 
         # Crisp rectangular hit indicator right on judgment line when struck
         if -8.0 <= (t_ms - nt) <= 55.0:
-            active_subdivs.append(int(n.get("subdivision", 4)))
+            active_subdivs.append(sub_i)
             alpha = 1.0 - max(0.0, (t_ms - nt)) / 55.0
             flash_c = tuple(min(255, int(c * (0.65 + 0.5 * alpha))) for c in col)
             cv2.rectangle(panel, (lx0 + 1, judge_y - 4), (lx1 - 1, judge_y + 4), flash_c, -1)
@@ -1284,10 +1374,20 @@ def export_generated_or_sbs_video(
     """
     dec_proc: Optional[subprocess.Popen] = None
 
-    max_note_sec = max((float(n.get("end_time_ms", n["time_ms"])) for n in notes), default=4000.0) / 1000.0 + 1.8
+    note_end_vals = []
+    for n in notes:
+        if not isinstance(n, dict):
+            continue
+        try:
+            v_e = float(n.get("end_time_ms") if n.get("end_time_ms") is not None else (n.get("time_ms") or 0.0))
+            if math.isfinite(v_e) and v_e >= 0.0:
+                note_end_vals.append(v_e)
+        except (ValueError, TypeError):
+            continue
+    max_note_sec = min(1800.0, (max(note_end_vals, default=4000.0) / 1000.0) + 1.8)
     out_fps = float(max(15.0, min(120.0, float(fps) if math.isfinite(fps) else 60.0)))
 
-    tmp_wav = out_mp4.with_suffix(".render_tmp.wav")
+    tmp_wav = out_mp4.with_suffix(f".{uuid.uuid4().hex[:6]}.render_tmp.wav")
     if source_media is not None and source_media.exists():
         info = _probe_media_info(source_media)
         video_dur = _probe_video_duration_sec(source_media, container_dur=info["container_dur"]) if info["has_video"] else 0.0
@@ -1422,6 +1522,26 @@ def export_generated_or_sbs_video(
         if rc != 0:
             raise RuntimeError(f"FFmpeg video encode failed: {stderr_out}")
     finally:
+        try:
+            if proc.stdin is not None and not proc.stdin.closed:
+                proc.stdin.close()
+        except Exception:
+            pass
+        try:
+            if proc.stderr is not None and not proc.stderr.closed:
+                proc.stderr.close()
+        except Exception:
+            pass
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=3)
+            except Exception:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=2)
+                except Exception:
+                    pass
         if dec_proc is not None:
             try:
                 if dec_proc.stdout is not None:

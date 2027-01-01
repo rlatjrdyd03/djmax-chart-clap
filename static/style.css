@@ -5,10 +5,12 @@
   --bg-void: #0e0f11;
   --bg-stage: #131518;
   --bg-panel: #181a1e;
+  --bg-panel-2: #15171b;
   --bg-header: #1f2227;
   --bg-subbar: #191c20;
   --bg-ctrl: #252930;
   --bg-ctrl-hover: #2f343d;
+  --bg-hover: #22262e;
   --bg-input: #111215;
 
   --border: #2a2e35;
@@ -22,6 +24,7 @@
 
   --font-ui: "Pretendard Variable", "Pretendard", "Malgun Gothic", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --font-mono: "JetBrains Mono", "Consolas", "SFMono-Regular", monospace;
+  --mono: var(--font-mono);
 }
 
 * {

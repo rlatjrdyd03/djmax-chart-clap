@@ -102,38 +102,50 @@
   }
 
   function inferSubdivision(pos, tol = 0.0005) {
-    const cands = tol > 0.004 ? [4, 8, 12, 16, 24, 32] : [4, 8, 12, 16, 24, 32, 48, 64];
-    for (const d of cands) {
+    const cands = [
+      [4, 0.0002],
+      [8, 0.0005],
+      [12, 0.0011],
+      [16, 0.0008],
+      [24, 0.0018],
+      [32, 0.0016],
+      [48, 0.0029],
+      [64, 0.0028],
+    ];
+    let bestScore = Infinity;
+    let bestRd = 192;
+    for (const [d, pen] of cands) {
       const k = Math.round(pos * d);
-      if (Math.abs(pos - k / d) < tol) {
+      const err = Math.abs(pos - k / d);
+      const maxE = Math.min(tol, 0.28 / d);
+      if (err <= maxE) {
         const g = gcd(k, d);
         const rd = d / g;
-        if (rd <= 2) return 4;
-        if (rd === 3 || rd === 6) return 12;
-        return rd;
+        const disp = rd <= 2 ? 4 : ((rd === 3 || rd === 6) ? 12 : rd);
+        const score = err + (tol <= 0.001 ? 0 : pen);
+        if (score < bestScore - 1e-9) {
+          bestScore = score;
+          bestRd = disp;
+        }
       }
     }
-    return tol > 0.004 ? 32 : 64;
+    return bestRd;
   }
 
   const state = {
     mode: "4B",
     difficulty: "SC",
-    selectedSongTitle: "",
-    selectedSongMeta: null,
-    hasCatalogBpm: false,
     isManualCvChart: false,
-    suggestItems: [],
-    suggestIndex: -1,
 
     baseBpm: 170.0,
-    offsetMs: 0.0,
+    offsetMs: 600.0,
     audioLatencyMs: 0.0,
     activeLibraryId: null,
     libraryItems: [],
     libFilterMode: "ALL",
     libSearchText: "",
     bpmChanges: [],
+    timingSegsCache: null,
     expandedRamps: new Set(),
     bpmGraphHoverRatio: null,
     bpmGraphAutoZoom: true,
@@ -171,6 +183,7 @@
     activeTab: "chart",
 
     chartImg: null,
+    planeDirection: "bottom_to_top",
     imgZoom: 1.0,
     imgPanX: 0,
     imgPanY: 0,
@@ -178,10 +191,11 @@
 
     audioCtx: null,
     clapBuffers: {},
+    activeClapNodes: new Set(),
     activePreset: "woodblock",
     distinctSide: true,
     metronome: false,
-    musicGain: 0.85,
+    musicGain: 0.70,
     clapGain: 1.15,
     nextNoteIdx: 0,
     nextMetroIdx: 0,
@@ -350,8 +364,34 @@
     if (tab === "image") setTimeout(fitImageViewport, 20);
   }
 
+  async function clearActiveSourceMedia() {
+    state.extractReqId++;
+    state.hasSourceMedia = false;
+    state.videoMeta = null;
+    state.videoRoi = null;
+    state.activeLibraryId = null;
+    if (el.videoPlayer) {
+      el.videoPlayer.pause();
+      el.videoPlayer.removeAttribute("src");
+      el.videoPlayer.load();
+    }
+    if (el.numVidStartSec) el.numVidStartSec.value = "";
+    if (el.numVidEndSec) el.numVidEndSec.value = "";
+    syncContextualPanels();
+    if (state.activeTab === "video") switchTab("chart");
+    try {
+      await fetch("/api/source_media", { method: "DELETE" });
+    } catch (_) {}
+  }
+
   function buildTimingSegments() {
     const base = Math.max(1, Number(state.baseBpm) || 160);
+    const curOff = Number.isFinite(Number(state.offsetMs)) ? Number(state.offsetMs) : 600;
+    const sig = `${base}|${curOff}|`
+      + (state.bpmChanges || []).map((b) => `${b.measure}:${b.bpm}:${b.is_bridge ? 1 : 0}:${b.is_ramp_step ? 1 : 0}:${b.ramp_id ?? ""}:${b.ramp_start_measure ?? ""}:${b.ramp_from_bpm ?? ""}`).join(",");
+    if (state.timingSegsCache && state.timingSegsCache.sig === sig) {
+      return state.timingSegsCache.segs;
+    }
     const raw = [{
       measure: 0,
       bpm: base,
@@ -377,7 +417,7 @@
       if (m <= raw[raw.length - 1].measure + 1e-9) raw[raw.length - 1] = { ...raw[raw.length - 1], ...entry, measure: raw[raw.length - 1].measure };
       else raw.push(entry);
     }
-    let curMs = state.hasSourceMedia ? (Number(state.offsetMs) || 0) : 600;
+    let curMs = curOff;
     const out = [];
     for (let i = 0; i < raw.length; i++) {
       if (i > 0) {
@@ -520,6 +560,7 @@
         i++;
       }
     }
+    state.timingSegsCache = { sig, segs: out };
     return out;
   }
 
@@ -634,7 +675,7 @@
         } else {
           n.duration = 0;
         }
-        n.subdivision = inferSubdivision(n.pos, 0.014);
+        n.subdivision = inferSubdivision(n.pos, 0.006);
       }
     }
     state.notes.sort((a, b) => a.time_ms - b.time_ms || String(a.lane).localeCompare(String(b.lane)));
@@ -800,6 +841,7 @@
     if (!force && state.clapBuffers[preset]) return state.clapBuffers[preset];
     if (!state.audioCtx) return null;
     const res = await fetch(`/api/clap-sample/${preset}?t=${Date.now()}`);
+    if (!res.ok) return null;
     const arr = await res.arrayBuffer();
     const audioBuf = await state.audioCtx.decodeAudioData(arr);
     state.clapBuffers[preset] = audioBuf;
@@ -808,6 +850,14 @@
 
   async function preloadClapBuffers() {
     await Promise.all(["woodblock", "clap", "rimshot", "click"].map((p) => loadClapBuffer(p)));
+  }
+
+  function stopScheduledClaps() {
+    for (const src of state.activeClapNodes) {
+      try { src.stop(); } catch (_) {}
+      try { src.disconnect(); } catch (_) {}
+    }
+    state.activeClapNodes.clear();
   }
 
   function fireClapSample(whenCtxSec, role, lane, isChord = false, isMetronome = false, isDownbeat = false) {
@@ -843,12 +893,19 @@
       src.connect(gainNode);
     }
     gainNode.connect(state.audioCtx.destination);
+    state.activeClapNodes.add(src);
+    src.onended = () => {
+      state.activeClapNodes.delete(src);
+      try { src.disconnect(); } catch (_) {}
+      try { gainNode.disconnect(); } catch (_) {}
+    };
     src.start(Math.max(state.audioCtx.currentTime, whenCtxSec));
   }
 
   function getCurrentSongMs() {
     if (!state.isPlaying) return state.currentSongMs;
     if (state.hasSourceMedia && !el.videoPlayer.paused) {
+      if (el.videoPlayer.seeking) return state.currentSongMs;
       return el.videoPlayer.currentTime * 1000;
     }
     const elapsedWallSec = state.audioCtx.currentTime - state.playStartCtxTime;
@@ -881,14 +938,16 @@
 
   function schedulerTick() {
     if (!state.isPlaying || !state.audioCtx) return;
+    if (state.hasSourceMedia && !el.videoPlayer.paused && el.videoPlayer.seeking) return;
     const nowCtx = state.audioCtx.currentTime;
     const curSongMs = getCurrentSongMs();
     state.currentSongMs = curSongMs;
 
+    let loopEndMs = null;
     if (state.loopEnabled) {
       const segs = buildTimingSegments();
       const loopStartMs = Math.max(0, measurePosToMs(Math.max(0, state.loopStartMeasure - 1), segs));
-      const loopEndMs = measurePosToMs(Math.max(state.loopStartMeasure, state.loopEndMeasure), segs);
+      loopEndMs = measurePosToMs(Math.max(state.loopStartMeasure, state.loopEndMeasure), segs);
       if (curSongMs >= loopEndMs) {
         seekToMs(loopStartMs, true);
         return;
@@ -901,7 +960,10 @@
 
     const lookaheadWallSec = 0.095;
     const lat = state.audioLatencyMs || 0;
-    const horizonSongMs = curSongMs + lookaheadWallSec * 1000 * state.playbackRate - lat;
+    let horizonSongMs = curSongMs + lookaheadWallSec * 1000 * state.playbackRate - lat;
+    if (loopEndMs != null) {
+      horizonSongMs = Math.min(horizonSongMs, loopEndMs - lat - 0.5);
+    }
 
     while (state.nextNoteIdx < state.notes.length) {
       const first = state.notes[state.nextNoteIdx];
@@ -924,7 +986,10 @@
         const hasMain = chordGroup.some((g) => g.role === "main");
         const special = chordGroup.find((g) => g.role === "side" || g.role === "trigger");
         if (state.distinctSide && special) {
-          fireClapSample(fireCtxTime, special.role, special.lane, chordGroup.length > 1);
+          const hasLeft = chordGroup.some((g) => g.lane === "SL" || g.lane === "TL");
+          const hasRight = chordGroup.some((g) => g.lane === "SR" || g.lane === "TR");
+          const panLane = (hasLeft && hasRight) ? "BOTH" : special.lane;
+          fireClapSample(fireCtxTime, special.role, panLane, chordGroup.length > 1);
           if (hasMain) fireClapSample(fireCtxTime, "main", "1", false);
         } else {
           fireClapSample(fireCtxTime, first.role, first.lane, chordGroup.length > 1);
@@ -983,6 +1048,7 @@
   function pausePlayback() {
     if (state.isPlaying) state.currentSongMs = getCurrentSongMs();
     state.isPlaying = false;
+    stopScheduledClaps();
     if (state.schedulerTimer) {
       clearInterval(state.schedulerTimer);
       state.schedulerTimer = null;
@@ -993,11 +1059,14 @@
   }
 
   function seekToMs(targetMs, keepPlaying = state.isPlaying) {
+    stopScheduledClaps();
     const clamped = Math.max(0, Math.min(state.durationMs, targetMs));
     state.currentSongMs = clamped;
     state.playStartSongMs = clamped;
     if (state.audioCtx) state.playStartCtxTime = state.audioCtx.currentTime;
-    if (state.hasSourceMedia) el.videoPlayer.currentTime = clamped / 1000;
+    if (state.hasSourceMedia && el.videoPlayer.readyState >= 1) {
+      el.videoPlayer.currentTime = clamped / 1000;
+    }
     resetSchedulerCursor(clamped);
     if (!keepPlaying && state.isPlaying) pausePlayback();
   }
@@ -1049,8 +1118,6 @@
       laneBounds.push({ id: ln.id, role: ln.role, x0: curX, x1: curX + lw });
       curX += lw;
     }
-    state.chartGeom = { gx0, gx1: curX, judgeY, pxPerMs, laneBounds, W, H };
-
     ctx.fillStyle = "#0b0c0e";
     ctx.fillRect(gx0, 0, curX - gx0, H);
 
@@ -1088,6 +1155,18 @@
     const curPosInfo = msToMeasurePos(tMs, segs);
     const baseMeasMs = (60000 / Math.max(1, state.baseBpm)) * 4;
     const pxPerMeasure = baseMeasMs * pxPerMs;
+    state.chartGeom = {
+      gx0,
+      gx1: curX,
+      judgeY,
+      pxPerMs,
+      pxPerMeasure,
+      isXmod,
+      curMeasureFloat: curPosInfo.measureFloat,
+      laneBounds,
+      W,
+      H,
+    };
     const posToY = (mFloat, msVal) => isXmod
       ? (judgeY - (mFloat - curPosInfo.measureFloat) * pxPerMeasure)
       : (judgeY - (msVal - tMs) * pxPerMs);
@@ -1316,16 +1395,17 @@
 
     const hudX = curX + 18;
     if (W - hudX >= 104) {
-      const isSoflanActive = Math.abs(curPosInfo.bpm - state.baseBpm) > 0.05;
+      const dispBpm = curPosInfo.displayBpm ?? curPosInfo.bpm;
+      const isSoflanActive = Math.abs(dispBpm - state.baseBpm) > 0.05;
       ctx.textAlign = "left";
       ctx.font = "600 11px Consolas, monospace";
       ctx.fillStyle = "#cfd4de";
       const titleTag = `${state.mode} GEAR`;
       ctx.fillText(titleTag, hudX, 24);
 
-      const curBpmStr = Number.isInteger(curPosInfo.bpm)
-        ? `${curPosInfo.bpm} BPM`
-        : `${curPosInfo.bpm.toFixed(1)} BPM`;
+      const curBpmStr = Math.abs(dispBpm - Math.round(dispBpm)) < 0.05
+        ? `${Math.round(dispBpm)} BPM`
+        : `${dispBpm.toFixed(1)} BPM`;
       ctx.fillStyle = isSoflanActive ? "#5ee696" : "#8f96a4";
       ctx.fillText(curBpmStr, hudX, 40);
 
@@ -1399,7 +1479,10 @@
         const mc = Math.max(1, col.measure_count || 1);
         if (mFloat >= sm - 1e-4 && mFloat <= sm + mc + 1e-4) {
           const frac = Math.max(0, Math.min(1, (mFloat - sm) / mc));
-          return { col, x0, x1, y0, y1, y: y1 - frac * (y1 - y0) };
+          const y = state.planeDirection === "top_to_bottom"
+            ? (y0 + frac * (y1 - y0))
+            : (y1 - frac * (y1 - y0));
+          return { col, x0, x1, y0, y1, y };
         }
       }
     }
@@ -1424,7 +1507,9 @@
       } else {
         const sm = col.start_measure || 0;
         const mc = Math.max(1, col.measure_count || 1);
-        const frac = Math.max(0, Math.min(1, (y1 - iy) / Math.max(1, y1 - y0)));
+        const frac = state.planeDirection === "top_to_bottom"
+          ? Math.max(0, Math.min(1, (iy - y0) / Math.max(1, y1 - y0)))
+          : Math.max(0, Math.min(1, (y1 - iy) / Math.max(1, y1 - y0)));
         return sm + frac * mc;
       }
     }
@@ -1690,7 +1775,7 @@
 
   function getCachedBpmContour(segs, dur) {
     const sig = `${state.baseBpm}|${state.offsetMs}|${state.hasSourceMedia ? 1 : 0}|${Math.round(dur)}|`
-      + (state.bpmChanges || []).map((b) => `${b.measure}:${b.bpm}:${b.is_bridge ? 1 : 0}:${b.is_ramp_step ? 1 : 0}:${b.ramp_id ?? ""}`).join(",");
+      + (state.bpmChanges || []).map((b) => `${b.measure}:${b.bpm}:${b.is_bridge ? 1 : 0}:${b.is_ramp_step ? 1 : 0}:${b.ramp_id ?? ""}:${b.ramp_start_measure ?? ""}:${b.ramp_from_bpm ?? ""}`).join(",");
     if (state.bpmContourCache && state.bpmContourCache.sig === sig) {
       return state.bpmContourCache;
     }
@@ -2289,6 +2374,7 @@
 
     state.isVideoChart = parsed.layout_style === "video_kymograph";
     state.isManualCvChart = parsed.layout_style !== "dom_exact" && parsed.layout_style !== "json_loaded" && !state.isVideoChart;
+    state.planeDirection = (!state.isVideoChart && parsed.direction === "top_to_bottom") ? "top_to_bottom" : "bottom_to_top";
     state.baseBpm = Number(parsed.base_bpm) || state.baseBpm;
     if (parsed.offset_ms != null) {
       state.offsetMs = Number(parsed.offset_ms) || 0;
@@ -2308,6 +2394,20 @@
     state.bpmGraphView.startMs = 0;
     state.bpmGraphView.endMs = state.durationMs;
     state.bpmGraphView.zoomed = false;
+    // Clamp A-B loop bounds safely to the newly loaded chart's measure range
+    if (state.loopStartMeasure > state.totalMeasures) {
+      state.loopStartMeasure = 1;
+      state.loopEndMeasure = Math.min(4, state.totalMeasures);
+      if (state.loopEnabled) {
+        state.loopEnabled = false;
+        el.btnToggleLoop.textContent = "반복 OFF";
+        el.btnToggleLoop.classList.remove("btn-accent");
+      }
+    } else if (state.loopEndMeasure > state.totalMeasures) {
+      state.loopEndMeasure = state.totalMeasures;
+    }
+    el.numLoopA.value = state.loopStartMeasure;
+    el.numLoopB.value = state.loopEndMeasure;
   }
 
   async function reparseCurrentImage() {
@@ -2317,7 +2417,7 @@
       const payload = {
         mode: state.mode,
         base_bpm: Number(el.numBpm.value) || 160,
-        offset_ms: 600,
+        offset_ms: state.hasSourceMedia ? state.offsetMs : 600,
         bpm_changes: state.bpmChanges,
         layout_style: el.selLayoutStyle.value,
         direction: el.selDirection.value,
@@ -2331,7 +2431,7 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
-      const data = await res.json();
+      const data = await readJsonSafe(res, "분석 실패");
       if (!res.ok) throw new Error(data.detail || "분석 실패");
       await applyParsedChart(data.parsed);
       const m = data.parsed.meta || {};
@@ -2370,18 +2470,6 @@
     state.imgZoom = Math.max(0.08, Math.min(3.0, z));
     state.imgPanX = (vw - state.chartImg.naturalWidth * state.imgZoom) / 2;
     state.imgPanY = (vh - state.chartImg.naturalHeight * state.imgZoom) / 2;
-  }
-
-  function syncFirstNoteToCurrentTime() {
-    if (!state.notes.length || !state.hasSourceMedia) return;
-    const curMs = el.videoPlayer.currentTime * 1000;
-    const first = state.notes[0];
-    const prevOffset = state.offsetMs;
-    state.offsetMs = 0;
-    const relFirstMs = measurePosToMs(first.measure + first.pos);
-    state.offsetMs = Math.round(curMs - relFirstMs);
-    recomputeAllNoteTimings(true);
-    setStatus(`첫 노트 싱크 완료 — 오프셋 ${prevOffset}ms → ${state.offsetMs}ms`);
   }
 
   function nextRampId() {
@@ -2427,7 +2515,8 @@
       if (item.is_bridge || item.is_ramp_step) return "";
       const isRamp = item.ramp_start_measure != null && Number(item.ramp_start_measure) < Number(item.measure) - 1e-4;
       if (isRamp) {
-        const rid = item.ramp_id ?? (idx + 1);
+        if (item.ramp_id == null) item.ramp_id = nextRampId();
+        const rid = item.ramp_id;
         const fromBpm = Number(item.ramp_from_bpm ?? state.baseBpm);
         const toBpm = Number(item.bpm);
         const isAccel = toBpm >= fromBpm;
@@ -2494,13 +2583,17 @@
     el.bpmChangeList.querySelectorAll("[data-soflan-m]").forEach((inp) => {
       inp.addEventListener("change", () => {
         state.bpmChanges[Number(inp.dataset.soflanM)].measure = Math.max(0, (Number(inp.value) || 1) - 1);
+        state.bpmChanges.sort((a, b) => a.measure - b.measure);
+        renderSoflanList();
         recomputeAllNoteTimings(true);
         schedulePlanePreviewRefresh();
       });
     });
     el.bpmChangeList.querySelectorAll("[data-soflan-b]").forEach((inp) => {
       inp.addEventListener("change", () => {
-        state.bpmChanges[Number(inp.dataset.soflanB)].bpm = Math.max(10, Number(inp.value) || 160);
+        const clampedBpm = Math.max(10, Math.min(999, Number(inp.value) || 160));
+        state.bpmChanges[Number(inp.dataset.soflanB)].bpm = clampedBpm;
+        inp.value = String(clampedBpm);
         recomputeAllNoteTimings(true);
         schedulePlanePreviewRefresh();
       });
@@ -2510,10 +2603,10 @@
         const delIdx = Number(btn.dataset.soflanDel);
         const delItem = state.bpmChanges[delIdx];
         state.bpmChanges.splice(delIdx, 1);
-        // Clean up any immediately preceding internal phase bridge attached to the deleted SOFLAN
+        // Clean up any immediately preceding internal phase bridge attached to the deleted SOFLAN (never touch another ramp's bridge!)
         if (delItem && delIdx > 0) {
           const prev = state.bpmChanges[delIdx - 1];
-          if (prev && prev.is_bridge && Math.abs((delItem.measure || 0) - (prev.measure || 0)) <= 2.05) {
+          if (prev && prev.is_bridge && !prev.ramp_id && Math.abs((delItem.measure || 0) - (prev.measure || 0)) <= 2.05) {
             state.bpmChanges.splice(delIdx - 1, 1);
           }
         }
@@ -2570,8 +2663,14 @@
     el.bpmChangeList.querySelectorAll("[data-ramp-del]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const rid = Number(btn.dataset.rampDel);
+        const arr = findRampArrival(rid);
+        const rStart = arr ? Number(arr.ramp_start_measure ?? arr.measure) : null;
         state.expandedRamps.delete(rid);
-        state.bpmChanges = state.bpmChanges.filter((b) => b.ramp_id !== rid);
+        state.bpmChanges = state.bpmChanges.filter((b) => {
+          if (b.ramp_id === rid) return false;
+          if (rStart != null && b.is_bridge && b.measure <= rStart + 0.05 && (rStart - b.measure) <= 2.05) return false;
+          return true;
+        });
         if (!state.bpmChanges.some((b) => !b.is_bridge && !b.is_ramp_step)) {
           state.bpmChanges = [];
         }
@@ -2628,7 +2727,7 @@
     setStatus(`${labelMap[exportType]} 렌더링 중...`);
 
     try {
-      const effOffset = state.hasSourceMedia ? state.offsetMs : 600;
+      const effOffset = Number.isFinite(Number(state.offsetMs)) ? Number(state.offsetMs) : 600;
       const res = await fetch("/api/export", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -2702,6 +2801,7 @@
 
   async function uploadAndParseChartBlob(blob, filename = "pasted_chart.png") {
     pausePlayback();
+    await clearActiveSourceMedia();
     state.isManualCvChart = true;
     const meta = extractMetaFromFilename(filename);
     if (meta.mode) {
@@ -2750,8 +2850,20 @@
     switchTab("video");
 
     await new Promise((r) => {
-      el.videoPlayer.onloadedmetadata = r;
-      el.videoPlayer.onerror = r;
+      if (el.videoPlayer.readyState >= 1) {
+        r();
+        return;
+      }
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(tmo);
+        r();
+      };
+      const tmo = setTimeout(done, 3000);
+      el.videoPlayer.onloadedmetadata = done;
+      el.videoPlayer.onerror = done;
     });
     // Jump to ~18% into video so falling notes are immediately visible for ROI check!
     const previewSec = Math.min(20, (el.videoPlayer.duration || 10) * 0.18);
@@ -2766,6 +2878,7 @@
 
   async function uploadGameplayVideoFile(file) {
     pausePlayback();
+    state.activeLibraryId = null;
     state.extractReqId++;
     setStatus(`플레이 영상 로드 및 기어·키모드 자동 탐지 중: ${file.name} (용량에 따라 수 초 소요)...`);
     const meta = extractMetaFromFilename(file.name);
@@ -2860,6 +2973,9 @@
       if (data.plane_chart_url) {
         await loadChartImageElement(`${data.plane_chart_url}?t=${Date.now()}`);
         if (reqId !== state.extractReqId) return;
+      } else {
+        state.chartImg = null;
+        if (el.lblImageInfo) el.lblImageInfo.textContent = "원본 평면 채보 (추출된 노트 없음)";
       }
       await applyParsedChart(data.parsed);
       const m = data.parsed.meta || {};
@@ -2909,6 +3025,7 @@
   }
 
   let planeRefreshTimer = null;
+  let planePreviewReqId = 0;
   function schedulePlanePreviewRefresh() {
     if (state.isManualCvChart || !state.notes.length) return;
     clearTimeout(planeRefreshTimer);
@@ -2919,6 +3036,7 @@
 
   async function refreshPlaneChartPreview() {
     if (!state.notes.length) return;
+    const reqId = ++planePreviewReqId;
     const prevText = el.lblImageInfo.textContent;
     el.lblImageInfo.textContent = "평면 채보 색상 다시 그리는 중...";
     try {
@@ -2934,7 +3052,9 @@
           color_mode: state.colorMode,
         }),
       });
-      const data = await res.json();
+      if (reqId !== planePreviewReqId) return;
+      const data = await readJsonSafe(res, "평면 채보 렌더 실패");
+      if (reqId !== planePreviewReqId) return;
       if (!res.ok) throw new Error(data.detail || "평면 채보 렌더 실패");
       if (data.columns) state.columnsOverlay = data.columns;
       await loadChartImageElement(`${data.plane_chart_url}?t=${Date.now()}`, true);
@@ -2997,7 +3117,9 @@
       return;
     }
     const rawTitle = (el.inputExportTitle.value || "").trim();
-    const baseName = rawTitle || `chart_${state.mode}`;
+    const cleaned = rawTitle.replace(/[\\/:*?"<>|\x00-\x1f]/g, "").replace(/\s+/g, " ").trim().replace(/^\.+|\.+$/g, "").slice(0, 80);
+    const safeBase = /^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i.test(cleaned) ? `${cleaned}_chart` : cleaned;
+    const baseName = safeBase || `chart_${state.mode}`;
     const fname = baseName.toUpperCase().includes(state.mode) ? `${baseName}.json` : `${baseName}_${state.mode}.json`;
     const payload = {
       format: "djmax_chart_clap_v1",
@@ -3005,6 +3127,7 @@
       mode: state.mode,
       base_bpm: state.baseBpm,
       offset_ms: state.offsetMs,
+      clap_offset_ms: state.audioLatencyMs || 0,
       bpm_changes: state.bpmChanges,
       total_measures: state.totalMeasures,
       is_video_chart: state.isVideoChart,
@@ -3025,27 +3148,72 @@
     try {
       const txt = await file.text();
       const data = JSON.parse(txt);
-      if (!Array.isArray(data.notes) || !data.notes.length) throw new Error("유효한 채보 JSON이 아닙니다.");
-      if (data.title) el.inputExportTitle.value = data.title;
+      if (!data || typeof data !== "object" || !Array.isArray(data.notes) || !data.notes.length) {
+        throw new Error("유효한 채보 JSON이 아닙니다.");
+      }
+      await clearActiveSourceMedia();
+      if (data.title) el.inputExportTitle.value = String(data.title);
       else {
         const meta = extractMetaFromFilename(file.name);
         if (meta.title) el.inputExportTitle.value = meta.title;
       }
+      const rawMode = String(data.mode || state.mode).toUpperCase();
+      const safeMode = ["4B", "5B", "6B", "8B"].includes(rawMode) ? rawMode : state.mode;
+      const rawBpm = Number(data.base_bpm);
+      const safeBpm = (Number.isFinite(rawBpm) && rawBpm >= 10 && rawBpm <= 999) ? rawBpm : 160;
+      const rawOff = Number(data.offset_ms);
+      const safeOff = (data.offset_ms != null && Number.isFinite(rawOff)) ? rawOff : 600;
+      const isVidCh = Boolean(data.is_video_chart);
+      const saneNotes = [];
+      let maxM = 1;
+      for (const rawN of data.notes) {
+        if (!rawN || typeof rawN !== "object") continue;
+        const lane = String(rawN.lane ?? "1");
+        const role = rawN.role || (lane === "SL" || lane === "SR" ? "side" : (lane === "TL" || lane === "TR" ? "trigger" : "main"));
+        const measure = Math.max(0, Math.floor(Number(rawN.measure) || 0));
+        const pos = Math.max(0, Math.min(0.999999, Number(rawN.pos) || 0));
+        const duration = Math.max(0, Number(rawN.duration) || 0);
+        const kind = rawN.kind === "long" || duration > 0 ? "long" : "tap";
+        const tMs = Number(rawN.time_ms);
+        const eMs = Number(rawN.end_time_ms);
+        const hasValidT = Number.isFinite(tMs) && tMs >= 0;
+        const endM = Math.ceil(measure + pos + duration - 1e-4);
+        if (endM > maxM) maxM = endM;
+        saneNotes.push({
+          ...rawN,
+          lane,
+          role,
+          measure,
+          pos,
+          duration,
+          kind,
+          subdivision: Number(rawN.subdivision) || inferSubdivision(pos),
+          time_ms: hasValidT ? tMs : 0,
+          end_time_ms: Number.isFinite(eMs) && eMs >= (hasValidT ? tMs : 0) ? eMs : (hasValidT ? tMs : 0),
+        });
+      }
+      if (!saneNotes.length) throw new Error("유효한 노트가 없는 JSON입니다.");
+      const allHaveTime = saneNotes.every((n) => Number.isFinite(Number(n.time_ms)) && n.time_ms > 0);
+      const rawTotalM = Number(data.total_measures);
+      const safeTotalM = Math.max(maxM, (Number.isFinite(rawTotalM) && rawTotalM >= 1) ? Math.round(rawTotalM) : maxM);
+      if (data.clap_offset_ms != null && Number.isFinite(Number(data.clap_offset_ms))) {
+        applyClapSyncMs(Number(data.clap_offset_ms), false);
+      }
       await applyParsedChart({
-        mode: data.mode || state.mode,
-        base_bpm: data.base_bpm || 160,
-        offset_ms: data.offset_ms != null ? data.offset_ms : 600,
-        bpm_changes: data.bpm_changes || [],
-        total_measures: data.total_measures || 8,
-        layout_style: data.is_video_chart ? "video_kymograph" : "json_loaded",
+        mode: safeMode,
+        base_bpm: safeBpm,
+        offset_ms: safeOff,
+        bpm_changes: Array.isArray(data.bpm_changes) ? data.bpm_changes : [],
+        total_measures: safeTotalM,
+        layout_style: (isVidCh && allHaveTime) ? "video_kymograph" : "json_loaded",
         columns: [],
-        notes: data.notes,
+        notes: saneNotes,
       });
       // Also render flat plane chart PNG preview for the loaded JSON without polluting exports/
       await refreshPlaneChartPreview();
       switchTab("chart");
       seekToFirstNotePreview();
-      setStatus(`채보 JSON 불러옴: ${file.name} (${data.notes.length.toLocaleString()} notes · ${data.base_bpm} BPM)`);
+      setStatus(`채보 JSON 불러옴: ${file.name} (${saneNotes.length.toLocaleString()} notes · ${safeBpm} BPM)`);
     } catch (err) {
       setStatus(`JSON 로드 오류: ${err.message}`);
     }
@@ -3184,10 +3352,15 @@
         ...(sTrim !== "" && Number.isFinite(Number(sTrim)) ? { gameplay_start_sec: Number(sTrim) } : {}),
         ...(eTrim !== "" && Number.isFinite(Number(eTrim)) ? { gameplay_end_sec: Number(eTrim) } : {}),
       } : baseMeta;
+      const existingItem = state.activeLibraryId
+        ? state.libraryItems.find((it) => it.id === state.activeLibraryId)
+        : null;
+      const updateId = (existingItem && existingItem.title === title) ? state.activeLibraryId : undefined;
       const res = await fetch("/api/library/save", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
+          ...(updateId ? { id: updateId } : {}),
           title,
           mode: state.mode,
           base_bpm: state.baseBpm,
@@ -3207,7 +3380,8 @@
       state.activeLibraryId = data.item.id;
       await fetchLibraryList();
       const vidNote = data.item.has_video ? " (영상 포함)" : "";
-      setStatus(`보관함에 저장됨: [${data.item.mode}] ${data.item.title}${vidNote}`);
+      const actionVerb = updateId ? "업데이트됨" : "저장됨";
+      setStatus(`보관함에 ${actionVerb}: [${data.item.mode}] ${data.item.title}${vidNote}`);
     } catch (err) {
       setStatus(`보관함 저장 오류: ${err.message}`);
     } finally {
@@ -3239,6 +3413,7 @@
 
       if (data.source_media_url) {
         el.videoPlayer.src = `${data.source_media_url}?t=${Date.now()}`;
+        el.videoPlayer.volume = Math.min(1.0, state.musicGain);
         el.videoPlayer.load();
         state.hasSourceMedia = true;
         const m = (data.parsed && data.parsed.meta) || {};
@@ -3294,7 +3469,7 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ title: entered.trim() }),
       });
-      const data = await res.json();
+      const data = await readJsonSafe(res, "이름 변경 실패");
       if (!res.ok) throw new Error(data.detail || "이름 변경 실패");
       if (state.activeLibraryId === item.id) el.inputExportTitle.value = data.item.title;
       await fetchLibraryList();
@@ -3309,7 +3484,19 @@
     try {
       const res = await fetch(`/api/library/${encodeURIComponent(item.id)}`, { method: "DELETE" });
       if (!res.ok) throw new Error("삭제 실패");
-      if (state.activeLibraryId === item.id) state.activeLibraryId = null;
+      if (state.activeLibraryId === item.id) {
+        state.activeLibraryId = null;
+        if (item.has_video && state.hasSourceMedia) {
+          pausePlayback();
+          state.hasSourceMedia = false;
+          state.videoMeta = null;
+          state.videoRoi = null;
+          el.videoPlayer.removeAttribute("src");
+          el.videoPlayer.load();
+          syncContextualPanels();
+          if (state.activeTab === "video") switchTab("chart");
+        }
+      }
       await fetchLibraryList();
       setStatus(`보관함에서 삭제됨: ${item.title}`);
     } catch (err) {
@@ -3332,6 +3519,7 @@
       btn.addEventListener("click", () => {
         state.mode = btn.dataset.mode;
         el.modeBtns.forEach((b) => b.classList.toggle("active", b === btn));
+        updateStatsPanel();
         if (state.chartImg && state.isManualCvChart) reparseCurrentImage();
       });
     });
@@ -3410,14 +3598,21 @@
       e.preventDefault();
       document.body.classList.remove("drag-over");
       const files = e.dataTransfer && e.dataTransfer.files ? Array.from(e.dataTransfer.files) : [];
+      let handled = 0;
       for (const f of files) {
         if (/\.json$/i.test(f.name)) {
+          handled++;
           await loadChartJsonFile(f);
         } else if (f.type.startsWith("image/") || /\.(png|jpe?g|webp|bmp)$/i.test(f.name)) {
+          handled++;
           await uploadAndParseChartBlob(f, f.name);
         } else if (f.type.startsWith("video/") || /\.(mp4|webm|mkv|mov|avi|flv|ts|m4v)$/i.test(f.name)) {
+          handled++;
           await uploadGameplayVideoFile(f);
         }
+      }
+      if (files.length > 0 && handled === 0) {
+        setStatus("지원하지 않는 파일 형식입니다 (영상 .mp4/.mkv/.webm, 평면 채보 이미지, 채보 .json 지원).");
       }
     });
 
@@ -3436,12 +3631,17 @@
     el.inputCustomWav.addEventListener("change", async (e) => {
       const file = e.target.files[0];
       if (!file) return;
-      const res = await fetch(`/api/upload/custom_clap?filename=${encodeURIComponent(file.name)}`, { method: "POST", body: file });
-      if (res.ok) {
+      try {
+        const res = await fetch(`/api/upload/custom_clap?filename=${encodeURIComponent(file.name)}`, { method: "POST", body: file });
+        const data = await readJsonSafe(res, "WAV 업로드 실패");
+        if (!res.ok) throw new Error(data.detail || "WAV 파일을 읽을 수 없습니다.");
         el.lblCustomWav.textContent = file.name;
         await ensureAudioContext();
         await loadClapBuffer("custom", true);
         fireClapSample(state.audioCtx.currentTime, "main", "1");
+        setStatus(`커스텀 클랩 WAV 적용됨: ${file.name}`);
+      } catch (err) {
+        setStatus(`커스텀 WAV 오류: ${err.message}`);
       }
       e.target.value = "";
     });
@@ -3474,6 +3674,52 @@
     el.chkVidShowRoi.addEventListener("change", () => { state.showVideoRoi = el.chkVidShowRoi.checked; });
     el.btnAutoDetectRoi.addEventListener("click", autoDetectVideoRoi);
     el.btnExtractFromVideo.addEventListener("click", extractChartFromLoadedVideo);
+    el.videoPlayer.addEventListener("loadedmetadata", () => {
+      if (state.hasSourceMedia && Number.isFinite(el.videoPlayer.duration) && el.videoPlayer.duration > 0) {
+        const vidMs = el.videoPlayer.duration * 1000;
+        if (vidMs > state.durationMs + 50) {
+          const wasFull = !state.bpmGraphView.zoomed;
+          state.durationMs = vidMs;
+          state.bpmContourCache = null;
+          if (wasFull) {
+            state.bpmGraphView.startMs = 0;
+            state.bpmGraphView.endMs = state.durationMs;
+          }
+        }
+        // Apply pending seek position once metadata is ready (prevents stuck 0.00s frame on library load)
+        if (!state.isPlaying && state.currentSongMs > 0) {
+          const tgtSec = Math.min(el.videoPlayer.duration, state.currentSongMs / 1000);
+          if (Math.abs((el.videoPlayer.currentTime || 0) - tgtSec) > 0.05) {
+            el.videoPlayer.currentTime = tgtSec;
+          }
+        }
+      }
+    });
+
+    el.videoPlayer.addEventListener("ended", () => {
+      if (state.isPlaying && state.audioCtx) {
+        const endMs = (Number.isFinite(el.videoPlayer.duration) && el.videoPlayer.duration > 0)
+          ? el.videoPlayer.duration * 1000
+          : (el.videoPlayer.currentTime * 1000);
+        state.currentSongMs = endMs;
+        state.playStartSongMs = endMs;
+        state.playStartCtxTime = state.audioCtx.currentTime;
+      }
+    });
+    el.videoPlayer.addEventListener("seeked", () => {
+      if (state.hasSourceMedia && state.isPlaying && state.audioCtx && !el.videoPlayer.paused) {
+        const syncedMs = el.videoPlayer.currentTime * 1000;
+        state.currentSongMs = syncedMs;
+        state.playStartSongMs = syncedMs;
+        state.playStartCtxTime = state.audioCtx.currentTime;
+        resetSchedulerCursor(syncedMs);
+      }
+    });
+    el.videoPlayer.addEventListener("error", () => {
+      if (state.hasSourceMedia && el.videoPlayer.getAttribute("src")) {
+        setStatus("브라우저가 이 영상 코덱의 미리보기 재생을 지원하지 않습니다 — 채보·클랩 재생과 MP4 내보내기는 정상 동작합니다.");
+      }
+    });
 
     // Interactive Video Gear ROI Drag Handles (left/right/top/judgment-line/move)
     let roiDragMode = null;
@@ -3482,6 +3728,7 @@
     el.videoOverlayCanvas.addEventListener("mousedown", (e) => {
       if (!state.videoRoi || !state.showVideoRoi || e.button !== 0) return;
       const { rect, scale, ox, oy } = getVideoDisplayRect();
+      if (!scale || !Number.isFinite(scale) || scale <= 0) return;
       const mx = e.clientX - rect.left;
       const my = e.clientY - rect.top;
       const r = state.videoRoi;
@@ -3503,6 +3750,7 @@
     window.addEventListener("mousemove", (e) => {
       if (!roiDragMode || !state.videoRoi || !roiStartBox) return;
       const { rect, vw, vh, scale } = getVideoDisplayRect();
+      if (!scale || !Number.isFinite(scale) || scale <= 0) return;
       const dx = (e.clientX - rect.left - roiStartMouse.mx) / scale;
       const dy = (e.clientY - rect.top - roiStartMouse.my) / scale;
       const b = roiStartBox;
@@ -3519,10 +3767,13 @@
       }
     });
     window.addEventListener("mouseup", () => { roiDragMode = null; });
+    window.addEventListener("blur", () => { roiDragMode = null; });
 
     // Tempo & SOFLAN
     el.numBpm.addEventListener("change", () => {
-      state.baseBpm = Math.max(10, Number(el.numBpm.value) || 160);
+      const clampedBpm = Math.max(10, Math.min(999, Number(el.numBpm.value) || 160));
+      state.baseBpm = clampedBpm;
+      el.numBpm.value = String(clampedBpm);
       recomputeAllNoteTimings(true);
       schedulePlanePreviewRefresh();
     });
@@ -3530,23 +3781,43 @@
       el.soflanWrap.hidden = !el.soflanWrap.hidden;
     });
     el.btnAddBpmChange.addEventListener("click", () => {
+      const wasHidden = el.bpmGraphWrap ? el.bpmGraphWrap.hidden : false;
       el.soflanWrap.hidden = false;
-      const curM = Math.max(1, Math.floor(msToMeasurePos(state.currentSongMs).measureFloat));
+      let curM = Math.max(1, Math.floor(msToMeasurePos(state.currentSongMs).measureFloat));
+      while (state.bpmChanges.some((b) => Math.abs((b.measure || 0) - curM) < 1e-4)) {
+        curM += 1;
+      }
       state.bpmChanges.push({ measure: curM, bpm: state.baseBpm });
+      state.bpmChanges.sort((a, b) => a.measure - b.measure);
       renderSoflanList();
       recomputeAllNoteTimings(true);
+      if (wasHidden) {
+        state.bpmGraphView.startMs = 0;
+        state.bpmGraphView.endMs = state.durationMs;
+        state.bpmGraphView.zoomed = false;
+      }
       schedulePlanePreviewRefresh();
     });
     if (el.btnAddBpmRamp) {
       el.btnAddBpmRamp.addEventListener("click", () => {
+        const wasHidden = el.bpmGraphWrap ? el.bpmGraphWrap.hidden : false;
         el.soflanWrap.hidden = false;
         const pos = msToMeasurePos(state.currentSongMs);
-        const curM = Math.max(1, Math.floor(pos.measureFloat));
-        const curB = Number(pos.bpm || state.baseBpm);
+        let curM = Math.max(1, Math.floor(pos.measureFloat));
+        while (state.bpmChanges.some((b) => (b.measure || 0) >= curM - 1e-4 && (b.measure || 0) <= curM + 2.0 + 1e-4)) {
+          curM += 1;
+        }
+        const curB = Number(pos.displayBpm ?? pos.bpm ?? state.baseBpm);
+        const targetB = curB >= 990 ? Math.max(10, Math.round(curB - 20)) : Math.min(999, Math.round(curB + 20));
         const rid = nextRampId();
-        rebuildLinearRamp(rid, curM, curM + 2, curB, Math.min(999, Math.round(curB + 20)));
+        rebuildLinearRamp(rid, curM, curM + 2, curB, targetB);
         renderSoflanList();
         recomputeAllNoteTimings(true);
+        if (wasHidden) {
+          state.bpmGraphView.startMs = 0;
+          state.bpmGraphView.endMs = state.durationMs;
+          state.bpmGraphView.zoomed = false;
+        }
         schedulePlanePreviewRefresh();
       });
     }
@@ -3567,7 +3838,9 @@
       }
     });
     el.numScrollSpeed.addEventListener("change", () => {
-      state.scrollSpeed = Math.max(0.4, Math.min(10, Number(el.numScrollSpeed.value) || 2.4));
+      const clampedSpd = Math.max(0.4, Math.min(10, Number(el.numScrollSpeed.value) || 2.4));
+      state.scrollSpeed = clampedSpd;
+      el.numScrollSpeed.value = String(clampedSpd);
     });
     el.selScrollMode.addEventListener("change", () => { state.scrollMode = el.selScrollMode.value; });
     el.chkShowSoflan.addEventListener("change", () => { state.showSoflan = el.chkShowSoflan.checked; });
@@ -3595,10 +3868,14 @@
       const laneObj = g.laneBounds.find((lb) => mx >= lb.x0 && mx <= lb.x1);
       if (!laneObj) return;
 
-      const clickedMs = state.currentSongMs + (g.judgeY - my) / g.pxPerMs;
-      if (clickedMs < 0) return;
-
-      const mf = msToMeasurePos(clickedMs).measureFloat;
+      let mf;
+      if (g.isXmod && g.pxPerMeasure > 0) {
+        mf = g.curMeasureFloat + (g.judgeY - my) / g.pxPerMeasure;
+      } else {
+        const clickedMs = state.currentSongMs + (g.judgeY - my) / g.pxPerMs;
+        if (clickedMs < 0) return;
+        mf = msToMeasurePos(clickedMs).measureFloat;
+      }
       if (mf < -0.02) return;
 
       const snap = state.editSnap || 16;
@@ -3606,19 +3883,30 @@
       const mIdx = Math.floor(snappedTotal + 1e-7);
       const pos = Number((snappedTotal - mIdx).toFixed(6));
 
-      const existIdx = state.notes.findIndex(
-        (n) => n.lane === laneObj.id && n.measure === mIdx && Math.abs(n.pos - pos) < 0.004
-      );
+      const delTolM = Math.max(0.008, 0.35 / snap);
+      let existIdx = -1;
+      let bestDistM = delTolM;
+      for (let i = 0; i < state.notes.length; i++) {
+        const n = state.notes[i];
+        if (n.lane !== laneObj.id) continue;
+        const dm = Math.abs(((n.measure || 0) + (n.pos || 0)) - snappedTotal);
+        if (dm < bestDistM) {
+          bestDistM = dm;
+          existIdx = i;
+        }
+      }
 
       if (e.button === 2 || existIdx >= 0) {
         if (existIdx >= 0) {
           state.notes.splice(existIdx, 1);
           recomputeAllNoteTimings();
+          schedulePlanePreviewRefresh();
           setStatus(`노트 삭제됨 — M${mIdx + 1} (${laneObj.id})`);
         }
         return;
       }
 
+      const hitMs = Math.max(0, Number(measurePosToMs(mIdx + pos).toFixed(2)));
       state.notes.push({
         id: 0,
         measure: mIdx,
@@ -3629,11 +3917,12 @@
         role: laneObj.role,
         kind: "tap",
         duration: 0,
-        time_ms: 0,
-        end_time_ms: 0,
+        time_ms: hitMs,
+        end_time_ms: hitMs,
       });
       state.totalMeasures = Math.max(state.totalMeasures, mIdx + 1);
       recomputeAllNoteTimings();
+      schedulePlanePreviewRefresh();
       setStatus(`노트 추가됨 — M${mIdx + 1} ${Math.round(pos * snap)}/${snap} (${laneObj.id})`);
     });
 
@@ -3707,6 +3996,14 @@
     el.timelineCanvas.addEventListener("mousedown", (e) => { scrubbing = true; scrubAt(e.clientX); });
     window.addEventListener("mousemove", (e) => { if (scrubbing) scrubAt(e.clientX); });
     window.addEventListener("mouseup", () => { scrubbing = false; });
+    window.addEventListener("blur", () => {
+      scrubbing = false;
+      draggingImg = false;
+      if (state.bpmGraphScrubbing) {
+        state.bpmGraphScrubbing = false;
+        state.bpmGraphHoverRatio = null;
+      }
+    });
 
     // Interactive BPM Flow Graph Scrub & Hover Readout
     if (el.bpmGraphCanvas) {
@@ -3756,25 +4053,41 @@
     el.btnPlayPause.addEventListener("click", () => (state.isPlaying ? pausePlayback() : startPlayback()));
     el.btnStop.addEventListener("click", () => { pausePlayback(); seekToFirstNotePreview(); });
     el.btnPrevMeas.addEventListener("click", () => {
-      const curM = Math.floor(msToMeasurePos(getCurrentSongMs()).measureFloat);
+      const curM = Math.floor(msToMeasurePos(getCurrentSongMs()).measureFloat + 1e-3);
       seekToMs(Math.max(0, measurePosToMs(Math.max(0, curM - 1))), state.isPlaying);
     });
     el.btnNextMeas.addEventListener("click", () => {
-      const curM = Math.floor(msToMeasurePos(getCurrentSongMs()).measureFloat);
+      const curM = Math.floor(msToMeasurePos(getCurrentSongMs()).measureFloat + 1e-3);
       seekToMs(measurePosToMs(curM + 1), state.isPlaying);
     });
 
     // Loop & Speed
-    el.numLoopA.addEventListener("change", () => { state.loopStartMeasure = Math.max(1, Number(el.numLoopA.value) || 1); });
-    el.numLoopB.addEventListener("change", () => { state.loopEndMeasure = Math.max(state.loopStartMeasure, Number(el.numLoopB.value) || 2); });
+    el.numLoopA.addEventListener("change", () => {
+      const maxM = Math.max(1, state.totalMeasures || 1);
+      const a = Math.max(1, Math.min(maxM, Math.round(Number(el.numLoopA.value) || 1)));
+      state.loopStartMeasure = a;
+      el.numLoopA.value = String(a);
+      if (state.loopEndMeasure < a) {
+        state.loopEndMeasure = a;
+        el.numLoopB.value = String(a);
+      }
+    });
+    el.numLoopB.addEventListener("change", () => {
+      const maxM = Math.max(1, state.totalMeasures || 1);
+      const b = Math.max(state.loopStartMeasure, Math.min(maxM, Math.round(Number(el.numLoopB.value) || state.loopStartMeasure)));
+      state.loopEndMeasure = b;
+      el.numLoopB.value = String(b);
+    });
     el.btnSetLoopA.addEventListener("click", () => {
-      const m = Math.max(1, Math.floor(msToMeasurePos(getCurrentSongMs()).measureFloat) + 1);
+      const maxM = Math.max(1, state.totalMeasures || 1);
+      const m = Math.max(1, Math.min(maxM, Math.floor(msToMeasurePos(getCurrentSongMs()).measureFloat) + 1));
       state.loopStartMeasure = m;
       el.numLoopA.value = m;
       if (state.loopEndMeasure < m) { state.loopEndMeasure = m; el.numLoopB.value = m; }
     });
     el.btnSetLoopB.addEventListener("click", () => {
-      const m = Math.max(state.loopStartMeasure, Math.floor(msToMeasurePos(getCurrentSongMs()).measureFloat) + 1);
+      const maxM = Math.max(1, state.totalMeasures || 1);
+      const m = Math.max(state.loopStartMeasure, Math.min(maxM, Math.floor(msToMeasurePos(getCurrentSongMs()).measureFloat) + 1));
       state.loopEndMeasure = m;
       el.numLoopB.value = m;
     });
@@ -3786,6 +4099,7 @@
 
     el.speedBtns.forEach((btn) => {
       btn.addEventListener("click", () => {
+        stopScheduledClaps();
         const curMs = getCurrentSongMs();
         state.playbackRate = Number(btn.dataset.rate) || 1.0;
         el.speedBtns.forEach((b) => b.classList.toggle("active", b === btn));
@@ -3801,7 +4115,9 @@
 
     // Keyboard Shortcuts
     window.addEventListener("keydown", (e) => {
-      if (e.target.tagName === "INPUT" || e.target.tagName === "SELECT" || e.target.tagName === "TEXTAREA") return;
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      if (e.target && (e.target.tagName === "INPUT" || e.target.tagName === "SELECT" || e.target.tagName === "TEXTAREA" || e.target.isContentEditable)) return;
+      if ((el.guideModal && !el.guideModal.hidden) || (el.libraryModal && !el.libraryModal.hidden)) return;
       if (e.code === "Space") {
         e.preventDefault();
         if (state.isPlaying) pausePlayback();
@@ -3809,12 +4125,12 @@
       } else if (e.code === "ArrowLeft") {
         e.preventDefault();
         const step = e.shiftKey ? 4 : 1;
-        const curM = Math.floor(msToMeasurePos(getCurrentSongMs()).measureFloat);
+        const curM = Math.floor(msToMeasurePos(getCurrentSongMs()).measureFloat + 1e-3);
         seekToMs(Math.max(0, measurePosToMs(Math.max(0, curM - step))), state.isPlaying);
       } else if (e.code === "ArrowRight") {
         e.preventDefault();
         const step = e.shiftKey ? 4 : 1;
-        const curM = Math.floor(msToMeasurePos(getCurrentSongMs()).measureFloat);
+        const curM = Math.floor(msToMeasurePos(getCurrentSongMs()).measureFloat + 1e-3);
         seekToMs(measurePosToMs(curM + step), state.isPlaying);
       } else if (e.code === "KeyI") {
         el.btnSetLoopA.click();

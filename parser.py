@@ -656,17 +656,44 @@ def compute_timing_map(
     notes: List[Dict[str, Any]],
     base_bpm: float,
     offset_ms: float = 0.0,
-    bpm_changes: Optional[List[Dict[str, float]]] = None,
+    bpm_changes: Optional[List[Dict[str, Any]]] = None,
     beats_per_measure: float = 4.0,
 ) -> List[Dict[str, Any]]:
     bpm = max(1.0, float(base_bpm))
+    # Use identical Schumaker ramp timing as WebAudio preview & MP4 export for standard 4/4 charts
+    if abs(float(beats_per_measure) - 4.0) < 1e-6 and bpm_changes and any(
+        ch.get("ramp_id") is not None for ch in bpm_changes
+    ):
+        from audio_video import _build_timing_segments, _measure_pos_to_ms
+        t_segs = _build_timing_segments(bpm, float(offset_ms), bpm_changes)
+        for n in notes:
+            m_start = float(n["measure"]) + float(n["pos"])
+            dur = max(0.0, float(n.get("duration", 0.0)))
+            n["time_ms"] = round(_measure_pos_to_ms(m_start, t_segs), 3)
+            n["end_time_ms"] = round(_measure_pos_to_ms(m_start + dur, t_segs), 3) if dur > 0 else n["time_ms"]
+        notes.sort(key=lambda x: (x["time_ms"], str(x.get("lane", ""))))
+        for idx, n in enumerate(notes):
+            n["id"] = idx
+        return notes
+
     segments: List[Tuple[float, float]] = [(0.0, bpm)]
     if bpm_changes:
-        for ch in sorted(bpm_changes, key=lambda x: float(x.get("measure", 0.0))):
-            m = max(0.0, float(ch.get("measure", 0.0)))
-            b = max(1.0, float(ch.get("bpm", bpm)))
-            if m <= 1e-6:
-                segments[0] = (0.0, b)
+        clean_chs: List[Tuple[float, float]] = []
+        for ch in bpm_changes:
+            if not isinstance(ch, dict):
+                continue
+            try:
+                m_v = float(ch.get("measure"))
+                b_v = float(ch.get("bpm"))
+            except (ValueError, TypeError):
+                continue
+            if not (math.isfinite(m_v) and math.isfinite(b_v)):
+                continue
+            clean_chs.append((max(0.0, m_v), max(1.0, min(1200.0, b_v))))
+        clean_chs.sort(key=lambda t: t[0])
+        for m, b in clean_chs:
+            if m <= segments[-1][0] + 1e-6:
+                segments[-1] = (segments[-1][0], b)
             else:
                 segments.append((m, b))
 
@@ -694,7 +721,7 @@ def compute_timing_map(
         n["time_ms"] = round(measure_to_ms(m_start), 3)
         n["end_time_ms"] = round(measure_to_ms(m_start + dur), 3) if dur > 0 else n["time_ms"]
 
-    notes.sort(key=lambda x: (x["time_ms"], x["lane"]))
+    notes.sort(key=lambda x: (x["time_ms"], str(x.get("lane", ""))))
     for idx, n in enumerate(notes):
         n["id"] = idx
     return notes
@@ -996,9 +1023,9 @@ def _try_parse_ez2pattern_output(
     r_ch = img_bgr[:, :, 2].astype(np.int16)
     gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
 
-    # Disjoint RGB masks for EZ2PATTERN note palette
-    mask_gold = (r_ch > 135) & (g_ch > 105) & (r_ch > b_ch * 1.65) & (g_ch > b_ch * 1.35)
-    mask_blue = (b_ch > 125) & (g_ch > 85) & (b_ch > r_ch * 1.55) & (b_ch - r_ch > 45) & (g_ch < b_ch * 0.87)
+    # Disjoint RGB masks for EZ2PATTERN note palette (wide enough for dimmed LN bodies & lossy JPEG!)
+    mask_gold = (r_ch > 120) & (g_ch > 95) & (r_ch > b_ch * 1.55) & (g_ch > b_ch * 1.30)
+    mask_blue = (b_ch > 110) & (g_ch > 78) & (b_ch > r_ch * 1.50) & (b_ch - r_ch > 38) & (g_ch < b_ch * 0.87)
     mask_red = (r_ch > 130) & (r_ch > g_ch * 1.65) & (r_ch > b_ch * 1.65)
     mask_teal = (b_ch > 95) & (g_ch > 95) & (r_ch < 115) & (g_ch > b_ch * 0.86) & (b_ch > r_ch * 1.45)
     mask_main = mask_gold | mask_blue
@@ -1410,6 +1437,42 @@ def parse_plane_chart_image(
     Full CV pipeline: Plane Chart Image (BGR) -> Structured DJMAX Chart JSON + Overlay Geometry.
     """
     mode = mode.upper()
+    if img_bgr is None or img_bgr.size == 0 or img_bgr.ndim < 2 or img_bgr.shape[0] < 16 or img_bgr.shape[1] < 16:
+        h_s = int(img_bgr.shape[0]) if (img_bgr is not None and img_bgr.ndim >= 2) else 0
+        w_s = int(img_bgr.shape[1]) if (img_bgr is not None and img_bgr.ndim >= 2) else 0
+        return {
+            "mode": mode,
+            "base_bpm": float(base_bpm),
+            "offset_ms": float(offset_ms),
+            "bpm_changes": bpm_changes or [],
+            "direction": direction,
+            "layout_style": layout_style,
+            "total_measures": 1,
+            "measure_height_px": 100.0,
+            "columns": [],
+            "notes": [],
+            "stats": {"total_notes": 0, "subdivisions": {}, "roles": {"main": 0, "side": 0, "trigger": 0, "long": 0}},
+            "meta": {"image_width": w_s, "image_height": h_s, "column_count": 0},
+        }
+    if img_bgr.ndim == 2:
+        img_bgr = cv2.cvtColor(img_bgr, cv2.COLOR_GRAY2BGR)
+    elif img_bgr.ndim == 3 and img_bgr.shape[2] == 4:
+        img_bgr = cv2.cvtColor(img_bgr, cv2.COLOR_BGRA2BGR)
+    elif img_bgr.ndim != 3 or img_bgr.shape[2] != 3:
+        return {
+            "mode": mode,
+            "base_bpm": float(base_bpm),
+            "offset_ms": float(offset_ms),
+            "bpm_changes": bpm_changes or [],
+            "direction": direction,
+            "layout_style": layout_style,
+            "total_measures": 1,
+            "measure_height_px": 100.0,
+            "columns": [],
+            "notes": [],
+            "stats": {"total_notes": 0, "subdivisions": {}, "roles": {"main": 0, "side": 0, "trigger": 0, "long": 0}},
+            "meta": {"image_width": int(img_bgr.shape[1]), "image_height": int(img_bgr.shape[0]), "column_count": 0},
+        }
     if layout_style == "auto" and direction == "bottom_to_top" and forced_col_count is None and measures_per_column is None:
         ez_fast = _try_parse_ez2pattern_output(
             img_bgr=img_bgr,
@@ -1633,7 +1696,7 @@ def parse_plane_chart_image(
             "bpm_changes": bpm_changes or [],
             "direction": direction,
             "layout_style": layout_style,
-            "total_measures": global_measure_offset,
+            "total_measures": max(1, int(global_measure_offset)),
             "measure_height_px": round(est_measure_h, 2),
             "columns": column_overlays,
             "notes": [],
@@ -1730,7 +1793,7 @@ def parse_plane_chart_image(
         dur_measures = 0.0
         if is_long:
             end_loc_m, end_raw_p, end_mh = _y_to_col_measure(y_end)
-            e_carry, eq_pos, _ = quantize_measure_pos(max(0.0, end_raw_p), end_mh, allowed_divs)
+            e_carry, eq_pos, _ = quantize_measure_pos(max(0.0, min(1.0, end_raw_p)), end_mh, allowed_divs)
             abs_end_m = g_off + end_loc_m + e_carry + eq_pos
             dur_measures = round(max(1.0 / 32.0, abs_end_m - (abs_measure + q_pos)), 6)
 

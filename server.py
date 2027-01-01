@@ -10,6 +10,7 @@ from typing import Any, Dict, List, Optional
 import asyncio
 import io
 import json
+import math
 import os
 import re
 import shutil
@@ -29,6 +30,9 @@ from parser import compute_timing_map, parse_plane_chart_image
 from video_parser import auto_detect_gear_roi, extract_chart_from_video, render_extracted_plane_chart_png
 from audio_video import (
     SAMPLE_RATE,
+    _probe_media_info,
+    _probe_video_duration_sec,
+    _stream_mix_media_to_wav,
     build_percussion_sample,
     export_generated_or_sbs_video,
     export_overlay_video,
@@ -64,7 +68,156 @@ STATE: Dict[str, Any] = {
     "custom_clap_path": None,
 }
 
-_WORKSPACE_CLEANUP_PREFIXES = ("source_media_", "generated_plane_", "plane_preview_")
+_WORKSPACE_CLEANUP_PREFIXES = (
+    "source_media_",
+    "generated_plane_",
+    "plane_preview_",
+    "chart_image_",
+    "custom_clap_",
+)
+_SAFE_EXT_RE = re.compile(r"^\.[a-z0-9]{1,8}$")
+
+
+async def _read_json_body(request: Request) -> Dict[str, Any]:
+    try:
+        body = await request.json()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"잘못된 JSON 요청 형식입니다: {exc}") from exc
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="JSON 객체 형식이 필요합니다.")
+    return body
+
+
+def _finite_float(val: Any, default: float, lo: Optional[float] = None, hi: Optional[float] = None) -> float:
+    if val in (None, ""):
+        out = default
+    else:
+        try:
+            out = float(val)
+        except (ValueError, TypeError):
+            out = default
+    if not math.isfinite(out):
+        out = default
+    if lo is not None and out < lo:
+        out = lo
+    if hi is not None and out > hi:
+        out = hi
+    return out
+
+
+_MAX_CHART_DURATION_MS = 1_800_000.0  # 30-minute safety cap against DoS payloads
+_MAX_CHART_MEASURES = 600             # 150 columns max (~27k px PNG)
+
+
+def _sanitize_bpm_changes(raw_bcs: Any, base_bpm: float) -> List[Dict[str, Any]]:
+    if not isinstance(raw_bcs, list):
+        return []
+    out: List[Dict[str, Any]] = []
+    for ch in raw_bcs:
+        if not isinstance(ch, dict):
+            continue
+        try:
+            m_val = float(ch.get("measure"))
+            b_val = float(ch.get("bpm"))
+        except (ValueError, TypeError):
+            continue
+        if not (math.isfinite(m_val) and math.isfinite(b_val)):
+            continue
+        item: Dict[str, Any] = {
+            "measure": max(0.0, min(float(_MAX_CHART_MEASURES), m_val)),
+            "bpm": max(1.0, min(1200.0, b_val)),
+        }
+        if ch.get("is_bridge"):
+            item["is_bridge"] = True
+        if ch.get("is_ramp_step"):
+            item["is_ramp_step"] = True
+        if ch.get("ramp_id") is not None:
+            item["ramp_id"] = ch.get("ramp_id")
+        if ch.get("ramp_start_measure") is not None:
+            try:
+                rsm = float(ch.get("ramp_start_measure"))
+                if math.isfinite(rsm):
+                    item["ramp_start_measure"] = max(0.0, min(float(_MAX_CHART_MEASURES), rsm))
+            except (ValueError, TypeError):
+                pass
+        if ch.get("ramp_from_bpm") is not None:
+            try:
+                rfb = float(ch.get("ramp_from_bpm"))
+                if math.isfinite(rfb):
+                    item["ramp_from_bpm"] = max(1.0, min(1200.0, rfb))
+            except (ValueError, TypeError):
+                pass
+        out.append(item)
+    return out
+
+
+def _sanitize_notes(raw_notes: Any, reject_nonfinite_time: bool = False) -> Tuple[List[Dict[str, Any]], bool]:
+    """Sanitize note dicts, returning (clean_notes, all_had_valid_time_ms). Raises HTTPException(400) on DoS/NaN."""
+    if not isinstance(raw_notes, list) or not raw_notes:
+        raise HTTPException(status_code=400, detail="채보 노트가 없습니다.")
+    clean: List[Dict[str, Any]] = []
+    all_valid_t = True
+    for raw_n in raw_notes:
+        if not isinstance(raw_n, dict):
+            continue
+        lane = str(raw_n.get("lane") if raw_n.get("lane") is not None else "1")
+        role = str(raw_n.get("role") or ("side" if lane in ("SL", "SR") else ("trigger" if lane in ("TL", "TR") else "main")))
+        if role not in ("main", "side", "trigger"):
+            role = "main"
+        meas = max(0, min(_MAX_CHART_MEASURES, int(_finite_float(raw_n.get("measure"), 0.0, 0.0, float(_MAX_CHART_MEASURES)))))
+        pos = _finite_float(raw_n.get("pos"), 0.0, 0.0, 0.999999)
+        dur = _finite_float(raw_n.get("duration"), 0.0, 0.0, 100.0)
+        kind = "long" if (raw_n.get("kind") == "long" or dur > 0.0) else "tap"
+        try:
+            subdiv = int(raw_n.get("subdivision") if raw_n.get("subdivision") is not None else 16)
+        except (ValueError, TypeError):
+            subdiv = 16
+        raw_t = raw_n.get("time_ms")
+        raw_e = raw_n.get("end_time_ms")
+        t_ms: Optional[float] = None
+        if raw_t is not None:
+            try:
+                tv = float(raw_t)
+                if not math.isfinite(tv):
+                    if reject_nonfinite_time:
+                        raise HTTPException(status_code=400, detail="노트 타임스탬프에 유효하지 않은 값(NaN/Inf)이 있습니다.")
+                    tv = -1.0
+                elif tv > _MAX_CHART_DURATION_MS:
+                    raise HTTPException(status_code=400, detail="채보 길이가 허용 최대치(30분)를 초과합니다.")
+                if tv >= 0.0:
+                    t_ms = tv
+            except (ValueError, TypeError):
+                pass
+        if t_ms is None:
+            all_valid_t = False
+            t_ms = 0.0
+        e_ms = t_ms
+        if raw_e is not None:
+            try:
+                ev = float(raw_e)
+                if math.isfinite(ev):
+                    if ev > _MAX_CHART_DURATION_MS:
+                        raise HTTPException(status_code=400, detail="채보 길이가 허용 최대치(30분)를 초과합니다.")
+                    if ev >= t_ms:
+                        e_ms = ev
+            except (ValueError, TypeError):
+                pass
+        note_copy = dict(raw_n)
+        note_copy.update({
+            "lane": lane,
+            "role": role,
+            "measure": meas,
+            "pos": pos,
+            "duration": dur,
+            "kind": kind,
+            "subdivision": subdiv,
+            "time_ms": t_ms,
+            "end_time_ms": e_ms,
+        })
+        clean.append(note_copy)
+    if not clean:
+        raise HTTPException(status_code=400, detail="유효한 채보 노트가 없습니다.")
+    return clean, all_valid_t
 
 
 def _cleanup_workspace(keep_newest: int = 4) -> int:
@@ -132,14 +285,21 @@ async def upload_binary(
     if kind not in ("chart_image", "source_media", "custom_clap"):
         raise HTTPException(status_code=400, detail="Unsupported upload kind")
 
-    safe_ext = Path(urllib.parse.unquote(filename)).suffix.lower() or ".bin"
+    raw_ext = Path(urllib.parse.unquote(filename)).suffix.lower()
+    safe_ext = raw_ext if _SAFE_EXT_RE.match(raw_ext) else ".bin"
     ts = int(time.time() * 1000)
-    dest = WORK_DIR / f"{kind}_{ts}{safe_ext}"
+    dest = WORK_DIR / f"{kind}_{ts}_{uuid.uuid4().hex[:6]}{safe_ext}"
 
+    written_bytes = 0
     with open(dest, "wb") as f:
         async for chunk in request.stream():
             if chunk:
                 f.write(chunk)
+                written_bytes += len(chunk)
+
+    if written_bytes == 0:
+        dest.unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail="빈 파일은 업로드할 수 없습니다.")
 
     info: Dict[str, Any] = {
         "ok": True,
@@ -167,6 +327,11 @@ async def upload_binary(
         try:
             if is_vid:
                 probe = await asyncio.to_thread(auto_detect_gear_roi, dest, "4B")
+                if int(probe.get("width", 0)) < 80 or int(probe.get("height", 0)) < 80:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="영상 트랙이 없거나 해상도가 너무 작습니다. 오디오 전용 파일이거나 손상된 영상입니다.",
+                    )
                 info.update(probe)
             else:
                 _, dur = await asyncio.to_thread(extract_media_audio_pcm, dest)
@@ -202,10 +367,7 @@ async def api_clear_source_media() -> JSONResponse:
 
 @app.post("/api/video/probe")
 async def api_video_probe(request: Request) -> JSONResponse:
-    try:
-        body = await request.json()
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"잘못된 요청 형식입니다: {exc}") from exc
+    body = await _read_json_body(request)
     vid_path_str = STATE.get("source_media_path")
     if not vid_path_str or not Path(vid_path_str).exists():
         raise HTTPException(status_code=400, detail="먼저 플레이 영상을 불러와 주세요.")
@@ -223,10 +385,7 @@ async def api_video_probe(request: Request) -> JSONResponse:
 
 @app.post("/api/video/extract")
 async def api_video_extract(request: Request) -> JSONResponse:
-    try:
-        body = await request.json()
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"잘못된 요청 형식입니다: {exc}") from exc
+    body = await _read_json_body(request)
     vid_path_str = STATE.get("source_media_path")
     if not vid_path_str or not Path(vid_path_str).exists():
         raise HTTPException(status_code=400, detail="먼저 플레이 영상을 불러와 주세요.")
@@ -239,16 +398,29 @@ async def api_video_extract(request: Request) -> JSONResponse:
         if roi is not None and not isinstance(roi, dict):
             raise ValueError("ROI 형식이 올바르지 않습니다.")
         raw_bpm = body.get("base_bpm")
-        user_bpm = float(raw_bpm) if raw_bpm not in (None, "", 0, "auto") else None
+        if raw_bpm not in (None, "", 0, "auto"):
+            user_bpm = float(raw_bpm)
+            if not math.isfinite(user_bpm) or user_bpm < 10.0 or user_bpm > 1200.0:
+                raise ValueError("기본 BPM은 10~1200 범위의 유한한 숫자여야 합니다.")
+        else:
+            user_bpm = None
         detect_side = bool(body.get("detect_side", True))
         detect_trigger = bool(body.get("detect_trigger", True))
         quantize_to_bpm = bool(body.get("quantize_to_bpm", True))
-        max_subdiv = int(body.get("max_subdivision", 64))
+        max_subdiv = max(4, min(192, int(body.get("max_subdivision", 64))))
 
         raw_start = body.get("start_sec")
         raw_end = body.get("end_sec")
         start_sec = float(raw_start) if raw_start not in (None, "", "auto") else None
         end_sec = float(raw_end) if raw_end not in (None, "", "auto") else None
+        if start_sec is not None and not math.isfinite(start_sec):
+            raise ValueError("구간 시작 시간(초)이 유효하지 않습니다.")
+        if end_sec is not None and not math.isfinite(end_sec):
+            raise ValueError("구간 종료 시간(초)이 유효하지 않습니다.")
+        if start_sec is not None and start_sec < 0.0:
+            start_sec = 0.0
+        if start_sec is not None and end_sec is not None and end_sec <= start_sec:
+            raise ValueError("구간 종료 시간(초)은 시작 시간보다 커야 합니다.")
     except (ValueError, TypeError) as exc:
         raise HTTPException(status_code=400, detail=f"추출 파라미터 오류: {exc}") from exc
 
@@ -293,31 +465,37 @@ async def api_video_extract(request: Request) -> JSONResponse:
         except Exception as exc:
             raise HTTPException(status_code=500, detail=f"평면 채보 이미지 생성 실패: {exc}") from exc
 
+    _cleanup_workspace(keep_newest=6)
     return JSONResponse({"ok": True, "parsed": parsed, "plane_chart_url": plane_png_url})
 
 
 @app.post("/api/render-plane-preview")
 async def api_render_plane_preview(request: Request) -> JSONResponse:
     """Fast live re-render of the flat plane-chart preview in either 'djmax' or 'subdivision' colors."""
-    body = await request.json()
-    notes = body.get("notes") or []
-    if not notes:
-        raise HTTPException(status_code=400, detail="채보 노트가 없습니다.")
+    body = await _read_json_body(request)
+    notes, _ = _sanitize_notes(body.get("notes"))
     mode = str(body.get("mode", "4B")).upper()
+    if mode not in ("4B", "5B", "6B", "8B"):
+        mode = "4B"
     color_mode = str(body.get("color_mode", "djmax"))
     if color_mode not in ("djmax", "subdivision", "subdivision_simple"):
         color_mode = "djmax"
+    base_bpm = _finite_float(body.get("base_bpm"), 160.0, 1.0, 1200.0)
+    bpm_changes = _sanitize_bpm_changes(body.get("bpm_changes"), base_bpm)
+    max_note_m = max((int(n["measure"]) + 1 for n in notes), default=1)
+    total_measures = max(1, min(_MAX_CHART_MEASURES, int(_finite_float(body.get("total_measures"), float(max_note_m), 1.0, float(_MAX_CHART_MEASURES)))))
     parsed_like = {
         "mode": mode,
-        "base_bpm": float(body.get("base_bpm", 160.0)),
-        "bpm_changes": body.get("bpm_changes") or [],
-        "total_measures": int(body.get("total_measures") or max((int(n.get("measure", 0)) + 1 for n in notes), default=1)),
+        "base_bpm": base_bpm,
+        "bpm_changes": bpm_changes,
+        "total_measures": total_measures,
         "notes": notes,
     }
-    plane_name = f"plane_preview_{mode}_{color_mode}_{int(time.time() * 1000)}.png"
+    plane_name = f"plane_preview_{mode}_{color_mode}_{int(time.time() * 1000)}_{uuid.uuid4().hex[:6]}.png"
     plane_path = WORK_DIR / plane_name
     cols_meta = await asyncio.to_thread(render_extracted_plane_chart_png, parsed_like, plane_path, 4, color_mode)
     STATE["chart_image_path"] = str(plane_path)
+    _cleanup_workspace(keep_newest=6)
     return JSONResponse({
         "ok": True,
         "plane_chart_url": f"/workspace/{plane_name}",
@@ -325,29 +503,44 @@ async def api_render_plane_preview(request: Request) -> JSONResponse:
     })
 
 
+_WIN_RESERVED_RE = re.compile(r"^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$", re.IGNORECASE)
+
+
+def _build_export_title_base(raw_title: str, mode: str) -> str:
+    safe_title = "".join(c for c in raw_title if c not in '\\/:*?"<>|' and ord(c) >= 32).strip(" .")
+    safe_title = " ".join(safe_title.split())[:80].strip(" .")
+    if not safe_title:
+        return ""
+    if _WIN_RESERVED_RE.match(safe_title):
+        safe_title = f"{safe_title}_chart"
+    has_mode_tag = bool(f"_{mode}" in safe_title.upper() or f" {mode}" in safe_title.upper())
+    return safe_title if has_mode_tag else f"{safe_title}_{mode}"
+
+
 @app.post("/api/export-plane-png")
 async def api_export_plane_png(request: Request) -> JSONResponse:
     """Render the current chart (edited or extracted) to a downloadable flat plane-chart PNG."""
-    body = await request.json()
-    notes = body.get("notes") or []
-    if not notes:
-        raise HTTPException(status_code=400, detail="채보 노트가 없습니다.")
+    body = await _read_json_body(request)
+    notes, _ = _sanitize_notes(body.get("notes"))
     mode = str(body.get("mode", "4B")).upper()
+    if mode not in ("4B", "5B", "6B", "8B"):
+        mode = "4B"
     color_mode = str(body.get("color_mode", "djmax"))
     raw_title = str(body.get("song_title", "")).strip()
-    safe_title = "".join(c for c in raw_title if c not in '\\/:*?"<>|').strip()
-    safe_title = " ".join(safe_title.split())[:80]
-    has_mode_tag = bool(safe_title and (f"_{mode}" in safe_title.upper() or f" {mode}" in safe_title.upper()))
-    title_base = safe_title if has_mode_tag else (f"{safe_title}_{mode}" if safe_title else "")
+    title_base = _build_export_title_base(raw_title, mode)
     stamp = time.strftime("%Y%m%d_%H%M%S")
     fname = f"{title_base}_chart.png" if title_base else f"plane_chart_{mode}_{stamp}.png"
     out_file = EXPORT_DIR / fname
 
+    base_bpm = _finite_float(body.get("base_bpm"), 160.0, 1.0, 1200.0)
+    bpm_changes = _sanitize_bpm_changes(body.get("bpm_changes"), base_bpm)
+    max_note_m = max((int(n["measure"]) + 1 for n in notes), default=1)
+    total_measures = max(1, min(_MAX_CHART_MEASURES, int(_finite_float(body.get("total_measures"), float(max_note_m), 1.0, float(_MAX_CHART_MEASURES)))))
     parsed_like = {
         "mode": mode,
-        "base_bpm": float(body.get("base_bpm", 160.0)),
-        "bpm_changes": body.get("bpm_changes") or [],
-        "total_measures": int(body.get("total_measures") or max((int(n.get("measure", 0)) + 1 for n in notes), default=1)),
+        "base_bpm": base_bpm,
+        "bpm_changes": bpm_changes,
+        "total_measures": total_measures,
         "notes": notes,
     }
     cols_meta = await asyncio.to_thread(render_extracted_plane_chart_png, parsed_like, out_file, 4, color_mode)
@@ -364,7 +557,7 @@ async def api_export_plane_png(request: Request) -> JSONResponse:
 
 @app.post("/api/parse")
 async def api_parse_chart(request: Request) -> JSONResponse:
-    body = await request.json()
+    body = await _read_json_body(request)
     img_path_str = STATE.get("chart_image_path")
     if not img_path_str or not Path(img_path_str).exists():
         raise HTTPException(status_code=400, detail="먼저 평면 채보 이미지를 불러와 주세요.")
@@ -374,23 +567,26 @@ async def api_parse_chart(request: Request) -> JSONResponse:
     if img is None:
         raise HTTPException(status_code=400, detail="채보 이미지를 읽을 수 없습니다.")
 
+    mode = str(body.get("mode", "4B")).upper()
+    if mode not in ("4B", "5B", "6B", "8B"):
+        raise HTTPException(status_code=400, detail=f"지원하지 않는 키 모드입니다: {mode}")
     forced_cols = body.get("forced_col_count")
-    forced_cols = int(forced_cols) if forced_cols not in (None, "", 0, "auto") else None
+    forced_cols = max(1, min(120, int(forced_cols))) if forced_cols not in (None, "", 0, "auto") else None
     mpc = body.get("measures_per_column")
-    mpc = int(mpc) if mpc not in (None, "", 0, "auto") else None
+    mpc = max(1, min(64, int(mpc))) if mpc not in (None, "", 0, "auto") else None
 
     parsed = parse_plane_chart_image(
         img_bgr=img,
-        mode=str(body.get("mode", "4B")),
-        base_bpm=float(body.get("base_bpm", 160.0)),
-        offset_ms=float(body.get("offset_ms", 0.0)),
+        mode=mode,
+        base_bpm=_finite_float(body.get("base_bpm"), 160.0, 1.0, 1200.0),
+        offset_ms=_finite_float(body.get("offset_ms"), 0.0, -60000.0, 600000.0),
         bpm_changes=body.get("bpm_changes") or [],
         layout_style=str(body.get("layout_style", "auto")),
         direction=str(body.get("direction", "bottom_to_top")),
         forced_col_count=forced_cols,
         measures_per_column=mpc,
-        max_subdivision=int(body.get("max_subdivision", 64)),
-        sensitivity=float(body.get("sensitivity", 1.0)),
+        max_subdivision=max(4, min(192, int(_finite_float(body.get("max_subdivision"), 64.0, 4.0, 192.0)))),
+        sensitivity=_finite_float(body.get("sensitivity"), 1.0, 0.25, 4.0),
     )
     return JSONResponse({"ok": True, "parsed": parsed})
 
@@ -398,7 +594,7 @@ async def api_parse_chart(request: Request) -> JSONResponse:
 @app.post("/api/load-sample")
 async def api_load_sample(request: Request) -> JSONResponse:
     """Generate & load a realistic 4B / 5B / 6B / 8B plane chart PNG + matching gameplay MP4."""
-    body = await request.json()
+    body = await _read_json_body(request)
     mode = str(body.get("mode", "4B")).upper()
     if mode not in ("4B", "5B", "6B", "8B"):
         mode = "4B"
@@ -452,31 +648,33 @@ async def api_export_video(request: Request) -> JSONResponse:
       export_type: 'overlay' | 'generated' | 'side_by_side' | 'wav_only'
     """
     t0 = time.perf_counter()
-    body = await request.json()
+    body = await _read_json_body(request)
     export_type = str(body.get("export_type", "generated"))
     mode = str(body.get("mode", "4B")).upper()
-    base_bpm = float(body.get("base_bpm", 160.0))
-    offset_ms = float(body.get("offset_ms", 0.0))
-    bpm_changes = body.get("bpm_changes") or []
-    notes = body.get("notes") or []
+    if mode not in ("4B", "5B", "6B", "8B"):
+        mode = "4B"
+    base_bpm = _finite_float(body.get("base_bpm"), 160.0, 1.0, 1200.0)
+    offset_ms = _finite_float(body.get("offset_ms"), 0.0, -60000.0, 600000.0)
+    bpm_changes = _sanitize_bpm_changes(body.get("bpm_changes"), base_bpm)
+    notes, all_have_time = _sanitize_notes(body.get("notes"))
 
-    if not notes:
-        raise HTTPException(status_code=400, detail="출력할 노트 데이터가 없습니다.")
-
-    preserve_time_ms = bool(body.get("preserve_time_ms", False))
+    preserve_time_ms = bool(body.get("preserve_time_ms", False)) and all_have_time
     if not preserve_time_ms:
         compute_timing_map(notes, base_bpm=base_bpm, offset_ms=offset_ms, bpm_changes=bpm_changes)
+        max_calc_ms = max((float(n.get("end_time_ms", n["time_ms"])) for n in notes), default=0.0)
+        if max_calc_ms > _MAX_CHART_DURATION_MS:
+            raise HTTPException(status_code=400, detail="채보 길이가 허용 최대치(30분)를 초과합니다.")
 
     preset = str(body.get("preset", "woodblock"))
     distinct_side = bool(body.get("distinct_side_trigger", True))
     metronome = bool(body.get("metronome_guide", False))
-    music_gain = float(body.get("music_gain", 0.85))
-    clap_gain = float(body.get("clap_gain", 1.15))
-    scroll_speed = float(body.get("scroll_speed", 2.4))
+    music_gain = _finite_float(body.get("music_gain"), 0.70, 0.0, 4.0)
+    clap_gain = _finite_float(body.get("clap_gain"), 1.15, 0.0, 4.0)
+    scroll_speed = _finite_float(body.get("scroll_speed"), 2.4, 0.25, 12.0)
     scroll_mode = str(body.get("scroll_mode", "cmod"))
     color_mode = str(body.get("color_mode", "subdivision"))
     show_soflan = bool(body.get("show_soflan", True))
-    clap_offset_ms = max(-300.0, min(300.0, float(body.get("clap_offset_ms", 0.0))))
+    clap_offset_ms = _finite_float(body.get("clap_offset_ms"), 0.0, -300.0, 300.0)
 
     custom_sample = None
     if preset == "custom" and STATE.get("custom_clap_path") and Path(STATE["custom_clap_path"]).exists():
@@ -489,10 +687,7 @@ async def api_export_video(request: Request) -> JSONResponse:
 
     stamp = time.strftime("%Y%m%d_%H%M%S")
     raw_title = str(body.get("song_title", "")).strip()
-    safe_title = "".join(c for c in raw_title if c not in '\\/:*?"<>|').strip()
-    safe_title = " ".join(safe_title.split())[:80]
-    has_mode_tag = bool(safe_title and (f"_{mode}" in safe_title.upper() or f" {mode}" in safe_title.upper()))
-    title_base = safe_title if has_mode_tag else (f"{safe_title}_{mode}" if safe_title else "")
+    title_base = _build_export_title_base(raw_title, mode)
 
     try:
         if export_type == "overlay":
@@ -546,32 +741,39 @@ async def api_export_video(request: Request) -> JSONResponse:
         elif export_type == "wav_only":
             fname = f"{title_base}.wav" if title_base else f"clap_{mode}_{stamp}.wav"
             out_file = EXPORT_DIR / fname
-            base_audio = None
             eff_src = src_media if include_source_audio else None
+            max_note_sec = (
+                max((float(n.get("end_time_ms", n.get("time_ms", 0.0))) for n in notes), default=4000.0)
+                + max(0.0, clap_offset_ms)
+            ) / 1000.0 + 1.5
             if eff_src is not None:
-                base_audio, dur_sec = await asyncio.to_thread(extract_media_audio_pcm, eff_src)
+                m_info = await asyncio.to_thread(_probe_media_info, eff_src)
+                vid_dur = (
+                    await asyncio.to_thread(_probe_video_duration_sec, eff_src, m_info["container_dur"])
+                    if m_info["has_video"] else 0.0
+                )
+                media_dur = max(vid_dur, float(m_info["container_dur"] or 0.0))
+                min_dur = max(media_dur, max_note_sec)
             else:
-                dur_sec = max((float(n.get("end_time_ms", n["time_ms"])) for n in notes), default=4000.0) / 1000.0 + 1.5
-            clap_audio = await asyncio.to_thread(
-                synthesize_clap_track,
+                m_info = None
+                min_dur = max(2.0, max_note_sec)
+            await asyncio.to_thread(
+                _stream_mix_media_to_wav,
+                out_wav=out_file,
+                source_media=eff_src,
                 notes=notes,
-                duration_sec=dur_sec,
+                min_dur_sec=min_dur,
                 preset=preset,
                 distinct_side_trigger=distinct_side,
                 metronome_guide=metronome,
                 base_bpm=base_bpm,
                 offset_ms=offset_ms,
+                music_gain=music_gain if (eff_src is not None and music_gain > 0.0) else 0.0,
+                clap_gain=clap_gain,
                 custom_sample=custom_sample,
                 clap_offset_ms=clap_offset_ms,
+                media_info=m_info,
                 bpm_changes=bpm_changes,
-            )
-            await asyncio.to_thread(
-                write_mixed_wav,
-                out_file,
-                base_audio,
-                clap_audio,
-                music_gain=music_gain if music_gain > 0 else 0.0,
-                clap_gain=clap_gain,
             )
         else:
             fname = f"{title_base}.mp4" if title_base else f"chart_{mode}_{stamp}.mp4"
@@ -625,27 +827,42 @@ def _safe_lib_id(item_id: str) -> str:
     return item_id
 
 
+def _safe_library_child(fname: Any) -> Optional[Path]:
+    """Resolve a filename strictly inside LIBRARY_DIR, rejecting any path traversal or external paths."""
+    if not isinstance(fname, str) or not fname.strip():
+        return None
+    if Path(fname).name != fname or fname in (".", ".."):
+        return None
+    try:
+        cand = (LIBRARY_DIR / fname).resolve()
+        if cand.parent != LIBRARY_DIR.resolve():
+            return None
+        return cand
+    except OSError:
+        return None
+
+
 def _library_summary(data: Dict[str, Any]) -> Dict[str, Any]:
-    vid_file = data.get("video_file")
-    has_video = bool(vid_file and (LIBRARY_DIR / vid_file).exists())
-    plane_file = data.get("plane_png")
-    has_plane = bool(plane_file and (LIBRARY_DIR / plane_file).exists())
+    vid_p = _safe_library_child(data.get("video_file"))
+    has_video = bool(vid_p and vid_p.exists())
+    plane_p = _safe_library_child(data.get("plane_png"))
+    has_plane = bool(plane_p and plane_p.exists())
     bpm_changes = data.get("bpm_changes") or []
     return {
         "id": data["id"],
         "title": data.get("title") or "제목 없음",
         "mode": data.get("mode", "4B"),
-        "base_bpm": float(data.get("base_bpm", 160.0)),
-        "total_measures": int(data.get("total_measures", 1)),
+        "base_bpm": _finite_float(data.get("base_bpm"), 160.0, 1.0, 1200.0),
+        "total_measures": int(_finite_float(data.get("total_measures"), 1.0, 1.0, 10000.0)),
         "note_count": int(data.get("note_count", len(data.get("notes") or []))),
         "long_count": int(data.get("long_count", 0)),
-        "soflan_count": sum(1 for bc in bpm_changes if not bc.get("is_bridge") and not bc.get("is_ramp_step")),
+        "soflan_count": sum(1 for bc in bpm_changes if isinstance(bc, dict) and not bc.get("is_bridge") and not bc.get("is_ramp_step")),
         "has_video": has_video,
         "has_plane": has_plane,
         "plane_color_mode": data.get("plane_color_mode", "djmax"),
-        "clap_offset_ms": float(data.get("clap_offset_ms", 0.0)),
+        "clap_offset_ms": _finite_float(data.get("clap_offset_ms"), 0.0, -300.0, 300.0),
         "saved_at": data.get("saved_at", ""),
-        "saved_ts": float(data.get("saved_ts", 0.0)),
+        "saved_ts": _finite_float(data.get("saved_ts"), 0.0),
     }
 
 
@@ -665,10 +882,8 @@ async def api_library_list() -> JSONResponse:
 
 @app.post("/api/library/save")
 async def api_library_save(request: Request) -> JSONResponse:
-    body = await request.json()
-    notes = body.get("notes") or []
-    if not notes:
-        raise HTTPException(status_code=400, detail="저장할 채보 노트가 없습니다.")
+    body = await _read_json_body(request)
+    notes, _ = _sanitize_notes(body.get("notes"), reject_nonfinite_time=True)
 
     mode = str(body.get("mode", "4B")).upper()
     if mode not in ("4B", "5B", "6B", "8B"):
@@ -678,17 +893,24 @@ async def api_library_save(request: Request) -> JSONResponse:
     existing_id = str(body.get("id") or "").strip()
     item_id = _safe_lib_id(existing_id) if existing_id else f"lib_{int(time.time() * 1000)}_{uuid.uuid4().hex[:6]}"
 
-    base_bpm = float(body.get("base_bpm", 160.0))
-    offset_ms = float(body.get("offset_ms", 0.0))
-    bpm_changes = body.get("bpm_changes") or []
-    total_measures = int(body.get("total_measures") or max((int(n.get("measure", 0)) + 1 for n in notes), default=1))
+    base_bpm = _finite_float(body.get("base_bpm"), 160.0, 1.0, 1200.0)
+    offset_ms = _finite_float(body.get("offset_ms"), 0.0, -60000.0, 600000.0)
+    bpm_changes = _sanitize_bpm_changes(body.get("bpm_changes"), base_bpm)
+    max_note_m = max((int(n["measure"]) + 1 for n in notes), default=1)
+    total_measures = max(1, min(_MAX_CHART_MEASURES, int(_finite_float(body.get("total_measures"), float(max_note_m), 1.0, float(_MAX_CHART_MEASURES)))))
     plane_color_mode = str(body.get("plane_color_mode", "djmax"))
     if plane_color_mode not in ("djmax", "subdivision", "subdivision_simple"):
         plane_color_mode = "djmax"
-    clap_offset_ms = max(-300.0, min(300.0, float(body.get("clap_offset_ms", 0.0))))
+    clap_offset_ms = _finite_float(body.get("clap_offset_ms"), 0.0, -300.0, 300.0)
     is_video_chart = bool(body.get("is_video_chart", False))
     include_video = bool(body.get("include_video", True))
     meta = body.get("meta") if isinstance(body.get("meta"), dict) else {}
+
+    # Pre-validate JSON serializability (no NaN/Inf anywhere inside meta/notes) BEFORE touching LIBRARY_DIR!
+    try:
+        json.dumps({"notes": notes, "bpm_changes": bpm_changes, "meta": meta}, ensure_ascii=False, allow_nan=False)
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(status_code=400, detail=f"저장 데이터에 유효하지 않은 수치(NaN/Inf)가 포함되어 있습니다: {exc}") from exc
 
     # Preserve existing linked video if overwriting an existing library item without a new workspace video
     prev_video_file = None
@@ -717,16 +939,19 @@ async def api_library_save(request: Request) -> JSONResponse:
                     shutil.copy2(str(src_p), str(dest_vid))
             video_file = dest_vid.name
             if prev_video_file and prev_video_file != video_file:
-                old_vid = LIBRARY_DIR / prev_video_file
-                if old_vid.exists():
+                old_vid = _safe_library_child(prev_video_file)
+                if old_vid and old_vid.exists():
                     try:
                         old_vid.unlink(missing_ok=True)
                     except OSError:
                         pass
         except Exception:
-            video_file = prev_video_file if (prev_video_file and (LIBRARY_DIR / prev_video_file).exists()) else None
-    elif prev_video_file and (LIBRARY_DIR / prev_video_file).exists():
-        video_file = prev_video_file
+            prev_p = _safe_library_child(prev_video_file)
+            video_file = prev_video_file if (prev_p and prev_p.exists()) else None
+    elif prev_video_file:
+        prev_p = _safe_library_child(prev_video_file)
+        if prev_p and prev_p.exists():
+            video_file = prev_video_file
 
     # Render crisp flat plane-chart PNG directly into LIBRARY_DIR for instant reopen
     plane_png_name = f"{item_id}_plane.png"
@@ -763,7 +988,11 @@ async def api_library_save(request: Request) -> JSONResponse:
         "saved_at": time.strftime("%Y-%m-%d %H:%M", time.localtime(now_ts)),
         "saved_ts": now_ts,
     }
-    json_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    try:
+        serialized = json.dumps(payload, ensure_ascii=False, allow_nan=False)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"저장 데이터에 유효하지 않은 수치(NaN/Inf)가 포함되어 있습니다: {exc}") from exc
+    json_path.write_text(serialized, encoding="utf-8")
     return JSONResponse({"ok": True, "item": _library_summary(payload)})
 
 
@@ -773,19 +1002,26 @@ async def api_library_load(item_id: str) -> JSONResponse:
     json_path = LIBRARY_DIR / f"{safe_id}.json"
     if not json_path.exists():
         raise HTTPException(status_code=404, detail="보관함에서 해당 채보를 찾을 수 없습니다.")
-    data = json.loads(json_path.read_text(encoding="utf-8"))
+    try:
+        data = json.loads(json_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("JSON root must be object")
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"보관함 파일이 손상되었습니다: {exc}") from exc
 
     plane_png_name = data.get("plane_png")
     plane_chart_url = None
-    if plane_png_name and (LIBRARY_DIR / plane_png_name).exists():
-        STATE["chart_image_path"] = str(LIBRARY_DIR / plane_png_name)
-        plane_chart_url = f"/library/{urllib.parse.quote(plane_png_name)}"
+    plane_p = _safe_library_child(plane_png_name)
+    if plane_p and plane_p.exists():
+        STATE["chart_image_path"] = str(plane_p)
+        plane_chart_url = f"/library/{urllib.parse.quote(plane_p.name)}"
 
     vid_file = data.get("video_file")
     source_media_url = None
-    if vid_file and (LIBRARY_DIR / vid_file).exists():
-        STATE["source_media_path"] = str(LIBRARY_DIR / vid_file)
-        source_media_url = f"/library/{urllib.parse.quote(vid_file)}"
+    vid_p = _safe_library_child(vid_file)
+    if vid_p and vid_p.exists():
+        STATE["source_media_path"] = str(vid_p)
+        source_media_url = f"/library/{urllib.parse.quote(vid_p.name)}"
     else:
         STATE["source_media_path"] = None
 
@@ -829,13 +1065,18 @@ async def api_library_rename(item_id: str, request: Request) -> JSONResponse:
     json_path = LIBRARY_DIR / f"{safe_id}.json"
     if not json_path.exists():
         raise HTTPException(status_code=404, detail="보관함 항목을 찾을 수 없습니다.")
-    body = await request.json()
+    body = await _read_json_body(request)
     new_title = str(body.get("title", "")).strip()[:100]
     if not new_title:
         raise HTTPException(status_code=400, detail="새 이름을 입력해 주세요.")
-    data = json.loads(json_path.read_text(encoding="utf-8"))
+    try:
+        data = json.loads(json_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("JSON root must be object")
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"보관함 파일이 손상되었습니다: {exc}") from exc
     data["title"] = new_title
-    json_path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    json_path.write_text(json.dumps(data, ensure_ascii=False, allow_nan=False), encoding="utf-8")
     return JSONResponse({"ok": True, "item": _library_summary(data)})
 
 
@@ -847,12 +1088,20 @@ async def api_library_delete(item_id: str) -> JSONResponse:
         raise HTTPException(status_code=404, detail="보관함 항목을 찾을 수 없습니다.")
     try:
         data = json.loads(json_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            data = {}
     except Exception:
         data = {}
-    for key in ("plane_png", "video_file"):
-        fname = data.get(key)
-        if fname:
-            p = LIBRARY_DIR / fname
+    for key, state_key in (("plane_png", "chart_image_path"), ("video_file", "source_media_path")):
+        p = _safe_library_child(data.get(key))
+        if p is not None:
+            cur_st = STATE.get(state_key)
+            if cur_st:
+                try:
+                    if Path(cur_st).resolve() == p:
+                        STATE[state_key] = None
+                except OSError:
+                    pass
             if p.exists():
                 p.unlink(missing_ok=True)
     json_path.unlink(missing_ok=True)

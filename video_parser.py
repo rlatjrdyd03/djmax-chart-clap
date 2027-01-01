@@ -132,7 +132,7 @@ def _probe_video_ffmpeg(video_path: Path) -> Dict[str, Any]:
     try:
         ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
         p = subprocess.run(
-            [ffmpeg, "-hide_banner", "-i", str(video_path)],
+            [ffmpeg, "-nostdin", "-hide_banner", "-i", str(video_path)],
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -148,7 +148,7 @@ def _probe_video_ffmpeg(video_path: Path) -> Dict[str, Any]:
                 + float(m_dur.group(3))
             )
         for line in err.splitlines():
-            if "Video:" in line:
+            if "Video:" in line and "(attached pic)" not in line.lower():
                 m_res = re.search(r",\s*(\d{2,5})x(\d{2,5})(?:\s*\[|,|\s|$)", line)
                 if m_res:
                     out["width"] = int(m_res.group(1))
@@ -172,7 +172,7 @@ def _count_frames_fast_ffmpeg(video_path: Path) -> Tuple[int, float]:
     try:
         ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
         p = subprocess.run(
-            [ffmpeg, "-v", "info", "-i", str(video_path), "-map", "0:v:0", "-c", "copy", "-f", "null", "-"],
+            [ffmpeg, "-nostdin", "-v", "info", "-i", str(video_path), "-map", "0:v:0", "-c", "copy", "-f", "null", "-"],
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -205,7 +205,7 @@ def _sample_frames_ffmpeg(
         sample_fps = (float(target_n + 8) / max(2.0, dur_sec)) if dur_sec > 2.0 else 0.8
         sample_fps = max(0.20, min(6.0, sample_fps))
         cmd = [
-            ffmpeg, "-v", "error", "-i", str(video_path),
+            ffmpeg, "-nostdin", "-v", "error", "-i", str(video_path),
             "-vf", f"fps={sample_fps:.4f},scale={sw}:{sh}:flags=area",
             "-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1",
         ]
@@ -236,13 +236,15 @@ def _sample_frames_ffmpeg(
 
 def _get_video_info(video_path: Path) -> Dict[str, Any]:
     cap = cv2.VideoCapture(str(video_path))
-    if not cap.isOpened():
-        raise ValueError(f"영상 파일을 열 수 없습니다: {video_path}")
-    w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-    h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-    cv_fps = float(cap.get(cv2.CAP_PROP_FPS))
-    raw_n = cap.get(cv2.CAP_PROP_FRAME_COUNT)
-    cap.release()
+    try:
+        if not cap.isOpened():
+            raise ValueError(f"영상 파일을 열 수 없습니다: {video_path}")
+        w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        cv_fps = float(cap.get(cv2.CAP_PROP_FPS))
+        raw_n = cap.get(cv2.CAP_PROP_FRAME_COUNT)
+    finally:
+        cap.release()
 
     raw_n_ok = bool(math.isfinite(raw_n) and 0 < raw_n < 10**8)
     n_frames = int(raw_n) if raw_n_ok else 0
@@ -266,6 +268,17 @@ def _get_video_info(video_path: Path) -> Dict[str, Any]:
         fps = 60.0
 
     dur = (n_frames / fps) if (fps > 0 and n_frames > 0) else 0.0
+    pkt_frames = 0
+    pkt_dur = 0.0
+    # MKV/WebM headers store only nominal DefaultDuration (hiding VFR dropped frames!), so do a
+    # ~40ms zero-decode packet count when container omits frame count or is MKV/WebM.
+    is_mkv_like = video_path.suffix.lower() in (".mkv", ".webm")
+    if (not raw_n_ok) or is_mkv_like:
+        pkt_frames, pkt_dur = _count_frames_fast_ffmpeg(video_path)
+        if pkt_frames > 0:
+            n_frames = pkt_frames
+        if pkt_dur > 0.0:
+            dur = pkt_dur
     if (n_frames <= 0 or dur <= 0.0) and ff["duration_sec"] > 0.0:
         dur = float(ff["duration_sec"])
         if n_frames <= 0:
@@ -279,10 +292,20 @@ def _get_video_info(video_path: Path) -> Dict[str, Any]:
         elif n_frames > 0 and fps > 0:
             dur = n_frames / fps
 
+    true_avg_fps = (pkt_frames / pkt_dur) if (pkt_frames > 0 and pkt_dur > 1.0) else (
+        (n_frames / ff["duration_sec"]) if (raw_n_ok and n_frames > 0 and ff["duration_sec"] > 1.0) else 0.0
+    )
     is_vfr = bool(
-        ff["avg_fps"] > 0.0
-        and fps > 0.0
-        and (abs(ff["avg_fps"] - fps) / fps) >= 0.0015
+        (
+            ff["avg_fps"] > 0.0
+            and fps > 0.0
+            and (abs(ff["avg_fps"] - fps) / fps) >= 0.0015
+        )
+        or (
+            true_avg_fps > 0.0
+            and fps > 0.0
+            and (abs(true_avg_fps - fps) / fps) >= 0.0025
+        )
     )
 
     return {
@@ -327,13 +350,15 @@ def auto_detect_gear_roi(video_path: Path, mode: str = "4B") -> Dict[str, Any]:
     # decode corrupted P-frames on random seek, so sample them sequentially via FFmpeg instead.
     if n >= 10 and info.get("seekable", True):
         cap = cv2.VideoCapture(str(video_path))
-        idxs = np.linspace(int(n * 0.10), int(n * 0.90), 40, dtype=int)
-        for fi in idxs:
-            cap.set(cv2.CAP_PROP_POS_FRAMES, int(fi))
-            ok, fr = cap.read()
-            if ok and fr is not None:
-                samples.append(cv2.resize(fr, (sw, sh), interpolation=cv2.INTER_AREA))
-        cap.release()
+        try:
+            idxs = np.linspace(int(n * 0.10), int(n * 0.90), 40, dtype=int)
+            for fi in idxs:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, int(fi))
+                ok, fr = cap.read()
+                if ok and fr is not None:
+                    samples.append(cv2.resize(fr, (sw, sh), interpolation=cv2.INTER_AREA))
+        finally:
+            cap.release()
 
     # Fallback to sequential FFmpeg sampling if seeking failed or returned identical frames (cue-less/duration-less MKV)
     seek_stuck = False
@@ -361,7 +386,7 @@ def auto_detect_gear_roi(video_path: Path, mode: str = "4B") -> Dict[str, Any]:
     stack = np.stack(samples, axis=0).astype(np.int16)
     n_samps = len(samples)
     y_scan_a, y_scan_b = int(sh * 0.06), int(sh * 0.56)
-    max_hw = int(min(sw * 0.72, sh * 0.74))
+    max_hw = int(min(sw * (0.96 if sw < sh else 0.72), sh * 0.74))
     min_hw = max(36, int(sh * 0.18))
     gap_tol = max(6, int(sh * 0.06))
     edge_step = max(2, int(round(sh * 4.0 / 540.0)))
@@ -398,6 +423,8 @@ def auto_detect_gear_roi(video_path: Path, mode: str = "4B") -> Dict[str, Any]:
                 merged_x.append((s, e))
 
         ey_b = min(ve_2d.shape[0], y_scan_b)
+        moat_min = max(5, int(round(sh * 0.012)))
+        gear_wide_thr = int(sh * 0.44)
         best_cand: Optional[Tuple[int, int]] = None
         best_sc = -1.0
         best_clipped = False
@@ -406,13 +433,31 @@ def auto_detect_gear_roi(video_path: Path, mode: str = "4B") -> Dict[str, Any]:
             if rw < min_hw:
                 continue
             if rw <= max_hw:
+                w_a, w_b = s, e
+                if use_edge_score and ey_b > y_scan_a and rw > gear_wide_thr:
+                    sub_cw = ve_2d[y_scan_a:ey_b, s : e + 1].sum(axis=0).astype(np.float64)
+                    zero_runs = _find_runs_1d(sub_cw <= 0.0, min_len=moat_min)
+                    if zero_runs:
+                        parts: List[Tuple[int, int]] = []
+                        p_cur = 0
+                        for zs, ze in zero_runs:
+                            if zs > p_cur:
+                                parts.append((p_cur, zs - 1))
+                            p_cur = ze + 1
+                        if p_cur < rw:
+                            parts.append((p_cur, rw - 1))
+                        valid_parts = [(pa, pb) for pa, pb in parts if (pb - pa + 1) >= min_hw]
+                        if valid_parts:
+                            pa_best, pb_best = max(valid_parts, key=lambda pr: float(sub_cw[pr[0] : pr[1] + 1].sum()))
+                            if float(sub_cw[pa_best : pb_best + 1].sum()) >= 0.70 * max(1.0, float(sub_cw.sum())):
+                                w_a, w_b = s + pa_best, s + pb_best
                 if use_edge_score and ey_b > y_scan_a:
-                    sc = float(ve_2d[y_scan_a:ey_b, s : e + 1].sum()) + 0.25 * float(col_hits[s : e + 1].sum())
+                    sc = float(ve_2d[y_scan_a:ey_b, w_a : w_b + 1].sum()) + 0.25 * float(col_hits[w_a : w_b + 1].sum())
                 else:
-                    sc = float(col_hits[s : e + 1].sum())
+                    sc = float(col_hits[w_a : w_b + 1].sum())
                 if sc > best_sc:
                     best_sc = sc
-                    best_cand = (s, e)
+                    best_cand = (w_a, w_b)
                     best_clipped = False
             else:
                 # If BGA noise bridged onto the gear, pick the densest gear-sized sub-window
@@ -421,10 +466,27 @@ def auto_detect_gear_roi(video_path: Path, mode: str = "4B") -> Dict[str, Any]:
                 csum = np.concatenate(([0.0], np.cumsum(col_w)))
                 win_sums = csum[win:] - csum[:-win]
                 bi = int(np.argmax(win_sums))
-                sc = float(win_sums[bi])
+                w_a, w_b = s + bi, s + bi + win - 1
+                # Trim outer BGA overflow separated by the static metal gear frame (a >=5px zero-edge moat)
+                sub_cw = col_w[bi : bi + win]
+                zero_runs = _find_runs_1d(sub_cw <= 0.0, min_len=moat_min)
+                if zero_runs:
+                    parts = []
+                    p_cur = 0
+                    for zs, ze in zero_runs:
+                        if zs > p_cur:
+                            parts.append((p_cur, zs - 1))
+                        p_cur = ze + 1
+                    if p_cur < win:
+                        parts.append((p_cur, win - 1))
+                    valid_parts = [(pa, pb) for pa, pb in parts if (pb - pa + 1) >= min_hw]
+                    if valid_parts:
+                        pa_best, pb_best = max(valid_parts, key=lambda pr: float(sub_cw[pr[0] : pr[1] + 1].sum()))
+                        w_a, w_b = s + bi + pa_best, s + bi + pb_best
+                sc = float(col_w[w_a - s : w_b - s + 1].sum())
                 if sc > best_sc:
                     best_sc = sc
-                    best_cand = (s + bi, s + bi + win - 1)
+                    best_cand = (w_a, w_b)
                     best_clipped = True
         return best_cand, best_sc, best_clipped
 
@@ -814,6 +876,47 @@ def _estimate_bpm_and_offset(
                     bpm = round(best_b2, 2)
                 else:
                     bpm = round(best_bpm, 1)
+
+                # Windowed integer-BPM anti-tilt guard: a mid-song phase jump (OBS frame drop or brief
+                # gimmick warp) can tilt global phasor coherence by ~0.1 BPM off an exact integer BPM
+                # (e.g. 153.0 -> 152.9). Compare 20s-windowed local 1/16+1/12 grid median error against
+                # `round(bpm)`: real decimal-BPM songs (e.g. MarbleBlue 198.22) achieve ~0.5ms vs ~5ms at
+                # 198.0 in every window, whereas phase-jumped integer songs win cleanly at `round(bpm)`!
+                b_int_cand = float(round(bpm))
+                if (
+                    abs(bpm - b_int_cand) > 1e-6
+                    and abs(bpm - b_int_cand) <= 0.30
+                    and len(arr_all) >= 60
+                    and (arr_all[-1] - arr_all[0]) >= 50000.0
+                ):
+                    def _win_grid_err(b_val: float, w_arr: np.ndarray) -> float:
+                        s16_w = 60000.0 / b_val / 4.0
+                        s12_w = 60000.0 / b_val / 3.0
+                        ang16 = w_arr * (2.0 * math.pi / s16_w)
+                        ph_w = math.atan2(float(np.mean(np.sin(ang16))), float(np.mean(np.cos(ang16))))
+                        off_w = (ph_w / (2.0 * math.pi)) * s16_w
+                        e16_w = np.abs(((w_arr - off_w + s16_w * 0.5) % s16_w) - s16_w * 0.5)
+                        e12_w = np.abs(((w_arr - off_w + s12_w * 0.5) % s12_w) - s12_w * 0.5)
+                        return float(np.median(np.minimum(e16_w, e12_w)))
+                    t_w0, t_w1 = float(arr_all[0]), float(arr_all[-1])
+                    e_cur_l, e_int_l = [], []
+                    ws_t = t_w0
+                    while ws_t < t_w1 - 8000.0:
+                        w_sub = arr_all[(arr_all >= ws_t) & (arr_all < ws_t + 20000.0)]
+                        if len(w_sub) >= 15:
+                            e_cur_l.append(_win_grid_err(bpm, w_sub))
+                            e_int_l.append(_win_grid_err(b_int_cand, w_sub))
+                        ws_t += 15000.0
+                    if len(e_cur_l) >= 3:
+                        wins_int = sum(1 for ei, ec in zip(e_int_l, e_cur_l) if ei + 0.45 < ec)
+                        med_int_w = float(np.median(e_int_l))
+                        med_cur_w = float(np.median(e_cur_l))
+                        if (
+                            wins_int >= max(3, int(math.ceil(0.65 * len(e_cur_l))))
+                            and med_int_w <= 2.5
+                            and med_int_w + 0.65 < med_cur_w
+                        ):
+                            bpm = b_int_cand
 
                 # High-BPM (>240 BPM, up to 480 BPM) un-halving:
                 # Stage 1..3 searches 80..240 BPM so normal 120..240 BPM songs never wrongly double.
@@ -2425,9 +2528,38 @@ def _recover_corrupted_plateaus(
                     if (v_open is not None and base_bpm_ref is not None and v_open > 0.5 and _pv > 0.5)
                     else b_loc_ref
                 )
+                prev_seg_b = None
+                for s_i_pr in range(len(segs) - 1, -1, -1):
+                    s_pr = segs[s_i_pr]
+                    s_t0 = float(s_pr["start_ms"])
+                    if s_t0 >= ps_ms - 80.0 or s_pr.get("is_bridge"):
+                        continue
+                    s_t1 = float(segs[s_i_pr + 1]["start_ms"]) if s_i_pr + 1 < len(segs) else ps_ms
+                    if (s_t1 - s_t0) >= 1500.0:
+                        prev_seg_b = float(s_pr["bpm"])
+                        break
+                prev_pv = 0.0
+                for pk_pr in range(p_idx - 1, -1, -1):
+                    if (pre_plateaus[pk_pr][1] - pre_plateaus[pk_pr][0]) >= 1500.0:
+                        prev_pv = float(pre_plateaus[pk_pr][2])
+                        break
+                same_prev_half_octave = (
+                    prev_seg_b is not None
+                    and prev_pv > 0.5
+                    and abs(b_est_q * 0.5 - prev_seg_b) / max(1.0, prev_seg_b) <= 0.02
+                    and (float(_pv) / prev_pv) < 1.55
+                )
                 if (0.46 <= (b_est_q / max(1.0, b_loc_ref)) <= 0.54 or 0.42 <= (b_est_q / max(1.0, b_oct_ref)) <= 0.58) and (b_est_q * 2.0 <= 640.0):
                     b_est_q *= 2.0
-                elif (1.85 <= (b_est_q / max(1.0, b_loc_ref)) <= 2.15 or 1.72 <= (b_est_q / max(1.0, b_oct_ref)) <= 2.35) and (b_est_q * 0.5 >= 15.0):
+                elif (
+                    1.85 <= (b_est_q / max(1.0, b_loc_ref)) <= 2.15
+                    or 1.72 <= (b_est_q / max(1.0, b_oct_ref)) <= 2.35
+                    or same_prev_half_octave
+                    or (
+                        b_est_q / max(1.0, b_oct_ref) >= 1.50
+                        and abs(b_est_q * 0.5 - b_oct_ref) < 0.45 * abs(b_est_q - b_oct_ref)
+                    )
+                ) and (b_est_q * 0.5 >= 15.0):
                     b_est_q *= 0.5
                 off_c, med_c, p90_c = _eval_cand_bpm(b_est_q)
                 if p90_c <= 2.8 and med_c <= 1.2 and p90_c <= 0.50 * p90_cur:
@@ -2950,7 +3082,9 @@ def extract_chart_from_video(
     else:
         info = _get_video_info(video_path)
 
-    w_vid, h_vid = info["width"], info["height"]
+    w_vid, h_vid = int(info.get("width", 0)), int(info.get("height", 0))
+    if w_vid < 80 or h_vid < 80:
+        raise ValueError("영상 트랙이 없거나 해상도가 너무 작습니다.")
     src_fps = float(info["fps"]) if info.get("fps") else 60.0
     # Normalize high-fps OBS recordings (e.g. 120/144fps capture of a 60Hz game) to exact 60fps CFR
     # and pin ALL streams (including VFR MP4s & NTSC 59.94) to strict CFR via `-vf fps=<fps>`.
@@ -2961,10 +3095,24 @@ def extract_chart_from_video(
             fps, pipe_fps_str = 60.0, "60"
     else:
         fps, pipe_fps_str = _snap_nominal_fps(src_fps)
-    x0 = max(0, min(w_vid - 40, int(round(float(roi["x0"])))))
-    x1 = max(x0 + 40, min(w_vid, int(round(float(roi["x1"])))))
-    y0 = max(0, min(h_vid - 80, int(round(float(roi["y0"])))))
-    y_judge_px = max(y0 + 80, min(h_vid - 2, int(round(float(roi["y_judge"])))))
+    required_roi = ("x0", "x1", "y0", "y_judge")
+    if not isinstance(roi, dict) or any(k not in roi for k in required_roi):
+        raise ValueError("ROI에 필수 좌표(x0, x1, y0, y_judge)가 모두 포함되어야 합니다.")
+    try:
+        rx0 = float(roi["x0"])
+        rx1 = float(roi["x1"])
+        ry0 = float(roi["y0"])
+        ryj = float(roi["y_judge"])
+    except (ValueError, TypeError) as exc:
+        raise ValueError(f"ROI 좌표가 유효한 숫자가 아닙니다: {exc}") from exc
+    if not all(math.isfinite(v) for v in (rx0, rx1, ry0, ryj)):
+        raise ValueError("ROI 좌표에 유한하지 않은 값(NaN/Inf)이 포함되어 있습니다.")
+    if rx1 <= rx0 + 20.0 or ryj <= ry0 + 40.0:
+        raise ValueError("ROI 영역이 너무 작거나 시작/끝 좌표가 뒤집혀 있습니다.")
+    x0 = max(0, min(w_vid - 40, int(round(rx0))))
+    x1 = max(x0 + 40, min(w_vid, int(round(rx1))))
+    y0 = max(0, min(h_vid - 80, int(round(ry0))))
+    y_judge_px = max(y0 + 80, min(h_vid - 2, int(round(ryj))))
 
     cw = x1 - x0
     # Crop slightly past y_judge so notes crossing the judgment line stay cleanly visible
@@ -3038,7 +3186,7 @@ def extract_chart_from_video(
     if need_cfr_filter:
         vf_chain = f"fps={pipe_fps_str}," + vf_chain
     cmd = [
-        ffmpeg, "-v", "error", "-i", str(video_path),
+        ffmpeg, "-nostdin", "-v", "error", "-i", str(video_path),
         "-vf", vf_chain,
         "-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1",
     ]
@@ -3293,12 +3441,25 @@ def extract_chart_from_video(
         auto_t0, auto_t1 = 0, T - 1
 
     # Combine automatic gameplay bounds with optional manual start_sec / end_sec trim
+    if start_sec is not None and end_sec is not None and float(end_sec) <= float(start_sec):
+        raise ValueError("구간 종료 시간(초)은 시작 시간보다 커야 합니다.")
+    if end_sec is not None and float(end_sec) <= 0.0:
+        raise ValueError("구간 종료 시간(초)은 0보다 커야 합니다.")
+    if start_sec is not None and float(start_sec) * fps >= float(max(0, T - 2)):
+        raise ValueError("구간 시작 시간(초)이 영상 전체 길이를 초과합니다.")
     trim_t0 = auto_t0
     trim_t1 = auto_t1
-    if start_sec is not None and float(start_sec) > 0.0:
-        trim_t0 = max(0, min(T - 1, int(round(float(start_sec) * fps))))
+    if start_sec is not None and float(start_sec) >= 0.0:
+        trim_t0 = max(0, min(T - 2, int(round(float(start_sec) * fps))))
     if end_sec is not None and float(end_sec) > 0.0:
-        trim_t1 = max(trim_t0 + 1, min(T - 1, int(round(float(end_sec) * fps))))
+        end_t = min(T - 1, max(1, int(round(float(end_sec) * fps))))
+        # If user set ONLY end_sec earlier than auto_t0 (e.g. wanting [0..end_sec]), start from 0 instead of 1-frame slice
+        if start_sec is None and end_t <= trim_t0:
+            trim_t0 = 0
+        trim_t1 = min(T - 1, max(trim_t0 + 1, end_t))
+    if trim_t1 <= trim_t0:
+        trim_t0 = max(0, min(trim_t0, T - 2))
+        trim_t1 = min(T - 1, trim_t0 + 1)
 
     # Recompute clean temporal median bg strictly inside [trim_t0, trim_t1]
     valid_u = unique_ts[(unique_ts >= trim_t0) & (unique_ts <= trim_t1)]
@@ -3387,14 +3548,14 @@ def extract_chart_from_video(
         bg = np.median(arr[bg_slice_idx], axis=0)
         lane_bgs[k] = bg
         diffs_main[k] = _compute_lane_contrast(arr, bg)
-        if mode in ("6B", "8B") or detect_side:
-            peak_s = np.zeros((T, Y), dtype=np.float32)
-            for si in (0, 1, 2):
-                arr_s = lanes_sub_arr[(k, si)]
-                bg_s = np.median(arr_s[bg_slice_idx], axis=0).astype(np.float32)
-                sub_bgs[(k, si)] = bg_s
-                np.maximum(peak_s, _compute_lane_contrast_u8(arr_s, bg_s), out=peak_s)
-            diffs_sub_peak_raw[k] = peak_s
+        # Always compute 3-slice sub-peaks so side-track de-bleed on main lanes stays clean even when detect_side=False
+        peak_s = np.zeros((T, Y), dtype=np.float32)
+        for si in (0, 1, 2):
+            arr_s = lanes_sub_arr[(k, si)]
+            bg_s = np.median(arr_s[bg_slice_idx], axis=0).astype(np.float32)
+            sub_bgs[(k, si)] = bg_s
+            np.maximum(peak_s, _compute_lane_contrast_u8(arr_s, bg_s), out=peak_s)
+        diffs_sub_peak_raw[k] = peak_s
     # Keep untouched full-lane contrast strictly for barline extraction & bottom-fx surge detection
     diffs_main_bar: Dict[str, np.ndarray] = dict(diffs_main)
 
@@ -3424,7 +3585,9 @@ def extract_chart_from_video(
         diff = _max_abs_diff_3c(arr, bg)
         b_c, g_c, r_c = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
         gap_cache[side_key] = (diff, b_c, g_c, r_c, bg)
-        if detect_side:
+        # Always build `masks_side` so main-lane side-bleed suppression & 5B Lane-3 de-bleed stay accurate
+        # even when `detect_side=False`; emission of SL/SR notes is gated below at `runs_side`.
+        if True:
             is_red = (r_c > 125.0) & (g_c < 115.0) & ((r_c - g_c) > 60.0) & ((r_c - b_c) > 15.0)
             ms1 = (diff > 45.0) & (g_c > b_c + 8.0) & (b_c >= 0.42 * g_c) & ((g_c - r_c) > 65.0) & (r_c < 105.0) & (~is_red)
             alt_key_s = side_key + "2"
@@ -3830,7 +3993,7 @@ def extract_chart_from_video(
     # Lane 3 turns half-cyan + half-purple bg into a mid-blue/teal smudge that looks like a fake Lane 3 LN
     # (and at direct SL->SR transitions, +-2px dilated sl_cov & sr_cov overlap too!).
     # Read Lane 3 from C3R under SL-only, C3L under SR-only, and require BOTH halves under SL&SR overlap!
-    if mode == "5B" and detect_side and "C3L" in gaps_arr and "C3R" in gaps_arr and "SL" in masks_side and "SR" in masks_side:
+    if mode == "5B" and "C3L" in gaps_arr and "C3R" in gaps_arr and "SL" in masks_side and "SR" in masks_side:
         def _dilate_y2(m2d: np.ndarray) -> np.ndarray:
             out_m = m2d.copy()
             for sh_y in (-2, -1, 1, 2):
@@ -3938,11 +4101,11 @@ def extract_chart_from_video(
     runs_side = {
         k: [_find_runs_1d_subpixel(m[t], min_run_px, diffs_side[k][t], 45.0) for t in range(T)]
         for k, m in masks_side.items()
-    }
+    } if detect_side else {}
     runs_trig = {
         k: [_find_runs_1d_subpixel(m[t], min_run_px, diffs_trig[k][t], 45.0) for t in range(T)]
         for k, m in masks_trig.items()
-    }
+    } if (mode == "8B" and detect_trigger) else {}
     del diffs_main_eff, diffs_side, diffs_trig
 
     # 3. Auto-estimate nominal scroll velocity v_nom (px per 1/fps frame) via falling-edge correlation!
@@ -4505,7 +4668,18 @@ def extract_chart_from_video(
                 elif y0_tr <= y_entry_loose and len(ob) >= 4:
                     v_tr = float(ob[-1][1] - ob[0][1]) / max(1.0, float(ob[-1][0] - ob[0][0]))
                     if 0.90 * v_global <= v_tr <= 1.10 * v_global:
-                        kept_vt.append(tr)
+                        # Require smooth frame-to-frame motion at v_global, not just an accidental
+                        # endpoint average caused by a stationary COMBO digit jumping onto a
+                        # downward-expanding keybeam/BGA behind a retreating long-note tail!
+                        step_vs = [
+                            float(ob[i][1] - ob[i - 1][1]) / max(1.0, float(ob[i][0] - ob[i - 1][0]))
+                            for i in range(1, len(ob))
+                        ]
+                        step_v_med = float(np.median(step_vs))
+                        tol_sv = max(1.5, 0.18 * v_global)
+                        inlier_frac = sum(1 for sv in step_vs if abs(sv - v_global) <= tol_sv) / max(1, len(step_vs))
+                        if (0.88 * v_global <= step_v_med <= 1.12 * v_global) and (inlier_frac >= 0.60):
+                            kept_vt.append(tr)
             valid_tracks = kept_vt
 
         all_h = [float(np.median(tr["heights"])) for tr in valid_tracks if len(tr["heights"]) >= 3]
@@ -4860,7 +5034,16 @@ def extract_chart_from_video(
                 if pi_s + 1 < len(plateaus):
                     nbrs.append((abs(pv_s - plateaus[pi_s + 1][2]) / max(1.0, plateaus[pi_s + 1][2]), pi_s + 1))
                 nbrs.sort()
-                if same_speed_sandwich or (nbrs and nbrs[0][0] < 0.12):
+                # Preserve genuine slow-BPM SOFLAN steps (e.g. 100 -> 90 -> 80) that have >=4 main notes,
+                # last >=1.5s, and differ by >=6.5% from neighbors (not an empty hold-only wobble or sandwich blip!)
+                is_real_slow_step = (
+                    (not same_speed_sandwich)
+                    and n_in >= 4
+                    and (pe_s - ps_s) >= 1500.0
+                    and bool(nbrs)
+                    and nbrs[0][0] >= 0.065
+                )
+                if same_speed_sandwich or ((not is_real_slow_step) and nbrs and nbrs[0][0] < 0.12):
                     ni = (pi_s - 1) if same_speed_sandwich else nbrs[0][1]
                     ns_n, ne_n, nv_n = plateaus[ni]
                     plateaus[ni] = (min(ns_n, ps_s), max(ne_n, pe_s), nv_n)
@@ -4906,8 +5089,18 @@ def extract_chart_from_video(
             for ps_g, pe_g, _pv_g in plateaus:
                 pm = (all_ts >= ps_g + 120.0) & (all_ts <= pe_g - 80.0)
                 n_pm = int(pm.sum())
-                if (n_pm >= 8 and float(np.median(e_min[pm])) > 5.5) or (
-                    n_pm >= 1 and (_pv_g / max(1.0, v_dom_g)) >= 2.0
+                ratio_g = _pv_g / max(1.0, v_dom_g)
+                # Preserve genuine sustained harmonic SOFLANs (e.g. 1/2x half-speed, 2/3x, 3/2x) whose
+                # notes also fit 1/16 or 1/12 of the base BPM but clearly hold >=22% different scroll speed!
+                is_sustained_harmonic_soflan = (
+                    n_pm >= 10
+                    and (pe_g - ps_g) >= 1800.0
+                    and (ratio_g <= 0.78 or ratio_g >= 1.28)
+                )
+                if (
+                    (n_pm >= 8 and float(np.median(e_min[pm])) > 5.5)
+                    or (n_pm >= 1 and ratio_g >= 2.0)
+                    or is_sustained_harmonic_soflan
                 ):
                     slice_ok = False
                     break
@@ -4939,14 +5132,61 @@ def extract_chart_from_video(
                 and (next_n_after - float(open_n_chk[-1]["time_ms"])) >= 2500.0
             )
             if is_empty_lead or is_phantom_lead:
+                if is_phantom_lead and float(open_n_chk[-1]["time_ms"]) <= (trim_t0 / max(1.0, fps)) * 1000.0 + 1800.0:
+                    # Drop confirmed key-guide / loading-fade phantom notes that lie before the real chart
+                    # so they don't get clamped onto M001+0.0000 with multi-second negative sync error!
+                    p0_end_ms = float(plateaus[0][1])
+                    parsed_notes = [n for n in parsed_notes if float(n["time_ms"]) > p0_end_ms]
                 plateaus.pop(0)
                 continue
             ratio_chk = plateaus[0][2] / max(1.0, richest_chk[2])
             if len(open_n_chk) < 10 and (ratio_chk < 0.42 or ratio_chk > 2.30):
                 plateaus[1] = (plateaus[0][0], plateaus[1][1], plateaus[1][2])
                 plateaus.pop(0)
-            else:
-                break
+                continue
+            # Also catch sparse long-note-biased openings (e.g. CRAVING 6B 10-note LN intro whose
+            # optical-flow velocity reads ~13% low -> fake 131 BPM) when `open_n_chk` locks cleanly
+            # onto `plateaus[1]`'s BPM and decisively rejects the velocity-implied BPM!
+            if 5 <= len(open_n_chk) < 25 and abs(plateaus[0][2] - plateaus[1][2]) / max(1.0, plateaus[1][2]) >= 0.05:
+                next_n_chk = [n for n in parsed_notes if (plateaus[1][0] + 100.0) <= n["time_ms"] <= (plateaus[1][1] - 80.0)]
+                if len(next_n_chk) >= 25:
+                    b_nxt, off_nxt = _estimate_bpm_and_offset(next_n_chk, user_bpm=None)
+                    b_raw0 = b_nxt * (plateaus[0][2] / max(1.0, plateaus[1][2]))
+                    if 40.0 <= b_raw0 <= 520.0 and abs(b_raw0 - b_nxt) / max(1.0, b_nxt) >= 0.045:
+                        _, off_r0 = _estimate_bpm_and_offset(open_n_chk, user_bpm=b_raw0)
+                        o_ts = np.array([float(n["time_ms"]) for n in open_n_chk], dtype=np.float64)
+                        s16_n, s12_n = 60000.0 / b_nxt / 4.0, 60000.0 / b_nxt / 3.0
+                        en = np.minimum(
+                            np.abs(((o_ts - off_nxt + s16_n * 0.5) % s16_n) - s16_n * 0.5),
+                            np.abs(((o_ts - off_nxt + s12_n * 0.5) % s12_n) - s12_n * 0.5),
+                        )
+                        s16_0, s12_0 = 60000.0 / b_raw0 / 4.0, 60000.0 / b_raw0 / 3.0
+                        e0 = np.minimum(
+                            np.abs(((o_ts - off_r0 + s16_0 * 0.5) % s16_0) - s16_0 * 0.5),
+                            np.abs(((o_ts - off_r0 + s12_0 * 0.5) % s12_0) - s12_0 * 0.5),
+                        )
+                        med_n, p90_n = float(np.median(en)), float(np.percentile(en, 90))
+                        med_0, p90_0 = float(np.median(e0)), float(np.percentile(e0, 90))
+                        # Also check quarter-beat/eighth-beat phasor coherence on LN-heavy openings where
+                        # low optical-flow velocity adds a constant projection shift to all LN timestamps!
+                        ln_frac_0 = sum(1 for n in open_n_chk if n.get("kind") == "long") / float(len(open_n_chk))
+                        def _coh12(b_v: float) -> float:
+                            av = o_ts * (2.0 * math.pi / (60000.0 / b_v))
+                            return 0.65 * float(abs(np.mean(np.exp(1j * av)))) + 0.35 * float(abs(np.mean(np.exp(1j * (2.0 * av)))))
+                        is_ln_drag_match = (
+                            ln_frac_0 >= 0.70
+                            and plateaus[0][2] < plateaus[1][2]
+                            and _coh12(b_nxt) >= 0.80
+                            and _coh12(b_nxt) >= _coh12(b_raw0) + 0.35
+                        )
+                        if (
+                            (med_n <= 2.5 and p90_n <= 5.5 and (med_n + 2.5 < med_0) and (p90_n < 0.55 * p90_0))
+                            or is_ln_drag_match
+                        ):
+                            plateaus[1] = (plateaus[0][0], plateaus[1][1], plateaus[1][2])
+                            plateaus.pop(0)
+                            continue
+            break
 
     barline_hybrid_active = False
     barline_count = 0
@@ -6531,10 +6771,18 @@ def render_extracted_plane_chart_png(
     """
     mode = str(parsed.get("mode", "4B")).upper()
     main_count = {"4B": 4, "5B": 5, "6B": 6, "8B": 6}.get(mode, 4)
-    notes = parsed.get("notes") or []
-    bpm_changes = parsed.get("bpm_changes") or []
-    base_bpm = float(parsed.get("base_bpm") or 160.0)
-    total_measures = max(1, int(parsed.get("total_measures") or 1))
+    notes = [n for n in (parsed.get("notes") or []) if isinstance(n, dict)]
+    bpm_changes = [bc for bc in (parsed.get("bpm_changes") or []) if isinstance(bc, dict)]
+    try:
+        raw_bb = float(parsed.get("base_bpm") or 160.0)
+        base_bpm = max(1.0, min(1200.0, raw_bb if math.isfinite(raw_bb) else 160.0))
+    except (ValueError, TypeError):
+        base_bpm = 160.0
+    try:
+        raw_tm = int(parsed.get("total_measures") or 1)
+    except (ValueError, TypeError):
+        raw_tm = 1
+    total_measures = max(1, min(600, raw_tm))
     mpc = max(1, int(measures_per_col))
     n_cols = int(math.ceil(total_measures / float(mpc)))
 
@@ -6582,10 +6830,14 @@ def render_extracted_plane_chart_png(
             return (161, 161, 70)
         if role == "trigger":
             return (68, 73, 210)
+        try:
+            sub_k = int(n.get("subdivision") or 16)
+        except (ValueError, TypeError):
+            sub_k = 16
         if color_mode == "subdivision":
-            return subdiv_bgr.get(int(n.get("subdivision", 16)), (176, 162, 154))
+            return subdiv_bgr.get(sub_k, (176, 162, 154))
         if color_mode == "subdivision_simple":
-            return subdiv_simple_bgr.get(int(n.get("subdivision", 16)), (176, 162, 154))
+            return subdiv_simple_bgr.get(sub_k, (176, 162, 154))
         ln = str(n.get("lane", "1"))
         if mode == "4B":
             return (199, 146, 37) if ln in ("2", "3") else (75, 178, 219)
@@ -6658,6 +6910,11 @@ def render_extracted_plane_chart_png(
 
     # Helper to draw a note segment across one or more columns (handles multi-column LNs!)
     def _draw_note_span(m_start: float, m_end: float, role: str, lane_str: str, bgr: Tuple[int, int, int], is_long: bool):
+        if not (math.isfinite(m_start) and math.isfinite(m_end)):
+            return
+        if m_start < -1e-4 or m_start >= float(total_measures) - 1e-4:
+            return
+        m_end = max(m_start, min(float(total_measures), m_end))
         c_start = max(0, min(n_cols - 1, int(math.floor(m_start / mpc))))
         c_end = max(c_start, min(n_cols - 1, int(math.floor(max(m_start, m_end - 1e-6) / mpc))))
         for ci in range(c_start, c_end + 1):
@@ -6670,14 +6927,17 @@ def render_extracted_plane_chart_png(
                 mid_x = x0 + col_w // 2
                 nx0, nx1 = (x0 + 1, mid_x - 1) if lane_str in ("SL", "TL") else (mid_x + 1, x1 - 1)
             else:
-                li = int(lane_str) - 1
+                try:
+                    li = int(lane_str) - 1
+                except ValueError:
+                    continue
                 if li < 0 or li >= main_count:
                     continue
                 nx0 = x0 + li * lane_w + 1
                 nx1 = x0 + (li + 1) * lane_w - 1
 
             if is_long:
-                body_c = tuple(int(c * 0.58) for c in bgr)
+                body_c = tuple(int(c * 0.68) for c in bgr)
                 top_y = max(y_top, min(yb_n - 4, yt_n))
                 bot_y = min(y_bot_c, yb_n)
                 if bot_y > top_y:
@@ -6689,23 +6949,33 @@ def render_extracted_plane_chart_png(
                     cv2.rectangle(canvas, (nx0, max(y_top, yb_n - 5)), (nx1, min(y_bot_c, yb_n)), bgr, -1)
 
     # Layer 1: Side tracks underneath
+    def _note_span_vals(n: Dict[str, Any]) -> Optional[Tuple[float, float]]:
+        try:
+            ms = float(n.get("measure") or 0) + float(n.get("pos") or 0.0)
+            dur = max(0.0, float(n.get("duration") or 0.0))
+            if not (math.isfinite(ms) and math.isfinite(dur)):
+                return None
+            return ms, ms + dur
+        except (ValueError, TypeError):
+            return None
+
     for n in notes:
         if n.get("role") == "side":
-            ms = float(n["measure"]) + float(n["pos"])
-            dur = float(n.get("duration") or 0.0)
-            _draw_note_span(ms, ms + dur, "side", str(n["lane"]), _note_bgr(n), n.get("kind") == "long")
+            sp = _note_span_vals(n)
+            if sp is not None:
+                _draw_note_span(sp[0], sp[1], "side", str(n.get("lane", "SL")), _note_bgr(n), n.get("kind") == "long")
     # Layer 2: 8B Triggers
     for n in notes:
         if n.get("role") == "trigger":
-            ms = float(n["measure"]) + float(n["pos"])
-            dur = float(n.get("duration") or 0.0)
-            _draw_note_span(ms, ms + dur, "trigger", str(n["lane"]), _note_bgr(n), n.get("kind") == "long")
+            sp = _note_span_vals(n)
+            if sp is not None:
+                _draw_note_span(sp[0], sp[1], "trigger", str(n.get("lane", "TL")), _note_bgr(n), n.get("kind") == "long")
     # Layer 3: Main notes on top
     for n in notes:
         if n.get("role", "main") == "main":
-            ms = float(n["measure"]) + float(n["pos"])
-            dur = float(n.get("duration") or 0.0)
-            _draw_note_span(ms, ms + dur, "main", str(n["lane"]), _note_bgr(n), n.get("kind") == "long")
+            sp = _note_span_vals(n)
+            if sp is not None:
+                _draw_note_span(sp[0], sp[1], "main", str(n.get("lane", "1")), _note_bgr(n), n.get("kind") == "long")
 
     # Green BPM & SOFLAN markers (hide internal phase-sync bridges & grouped ramp micro-steps)
     def _fmt_bpm_short(v: float) -> str:
@@ -6718,12 +6988,21 @@ def render_extracted_plane_chart_png(
         r_start = bc.get("ramp_start_measure")
         if r_start is None:
             continue
-        r_s = float(r_start)
-        r_e = float(bc.get("measure", r_s))
+        try:
+            r_s = float(r_start)
+            r_e = float(bc.get("measure") if bc.get("measure") is not None else r_s)
+            from_b = float(bc.get("ramp_from_bpm") if bc.get("ramp_from_bpm") is not None else base_bpm)
+            to_b = float(bc.get("bpm") if bc.get("bpm") is not None else base_bpm)
+        except (ValueError, TypeError):
+            continue
+        if not (math.isfinite(r_s) and math.isfinite(r_e) and math.isfinite(from_b) and math.isfinite(to_b)):
+            continue
         if r_e <= r_s + 1e-4:
             continue
-        from_b = float(bc.get("ramp_from_bpm", base_bpm))
-        to_b = float(bc.get("bpm", base_bpm))
+        if r_e <= 0.0 or r_s >= float(total_measures):
+            continue
+        r_s = max(0.0, r_s)
+        r_e = min(float(total_measures), r_e)
         is_accel = to_b >= from_b
         band_bgr = np.array([150, 205, 40] if is_accel else [245, 165, 65], dtype=np.float32)
         line_bgr = (155, 215, 45) if is_accel else (245, 175, 75)
@@ -6753,11 +7032,18 @@ def render_extracted_plane_chart_png(
         if not bc.get("is_bridge") and not bc.get("is_ramp_step") and bc.get("ramp_start_measure") is None
     ]
     for bm in bpm_marks:
-        m_val = float(bm.get("measure", 0.0))
-        b_val = float(bm.get("bpm", base_bpm))
+        try:
+            m_val = float(bm.get("measure") if bm.get("measure") is not None else 0.0)
+            b_val = float(bm.get("bpm") if bm.get("bpm") is not None else base_bpm)
+        except (ValueError, TypeError):
+            continue
+        if not (math.isfinite(m_val) and math.isfinite(b_val)):
+            continue
+        if m_val < -1e-4 or m_val > float(total_measures) + 1e-4:
+            continue
         ci = max(0, min(n_cols - 1, int(math.floor(m_val / mpc))))
-        x0, _yt, x1, y_bot_c, sm, _nb = col_geoms[ci]
-        by = int(round(y_bot_c - (m_val - sm) * meas_px))
+        x0, y_top_c, x1, y_bot_c, sm, _nb = col_geoms[ci]
+        by = max(y_top_c, min(y_bot_c, int(round(y_bot_c - (m_val - sm) * meas_px))))
         cv2.line(canvas, (x0 - 4, by), (x1 + 4, by), (0, 230, 0), 1)
         b_txt = _fmt_bpm_short(b_val)
         cv2.putText(canvas, b_txt, (x1 + 5, by - 2), cv2.FONT_HERSHEY_SIMPLEX, 0.35, (0, 235, 0), 1, cv2.LINE_AA)
